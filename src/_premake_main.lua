@@ -156,7 +156,7 @@
 ---
 
 	function m.locateUserScript()
-		local defaults = { "cmake-bns.lua", "premake5.lua", "premake4.lua" }
+		local defaults = { "cmake-bns.toml", "premake.toml", "cmake-bns.lua", "premake5.lua", "premake4.lua" }
 		for i = 1, #defaults do
 			if os.isfile(defaults[i]) then
 				_MAIN_SCRIPT = defaults[i]
@@ -182,6 +182,15 @@
 ---
 
 	function m.prepareAction()
+		-- Infer `edit` or `init` action when front-end flags are passed without an explicit action
+		if not _ACTION and not _OPTIONS["help"] and not _OPTIONS["version"] and not _OPTIONS["interactive"] then
+			if _OPTIONS["edit"] or _OPTIONS["open-editor"] then
+				_ACTION = "edit"
+			elseif _OPTIONS["init"] or _OPTIONS["blank"] or _OPTIONS["import"] or _OPTIONS["auto"] or _OPTIONS["from"] then
+				_ACTION = "init"
+			end
+		end
+
 		p.action.set(_ACTION)
 
 		-- Allow the action to initialize stuff.
@@ -198,23 +207,50 @@
 ---
 
 	function m.runUserScript()
-		if _ACTION == "init" then
+		if _ACTION == "init" or _ACTION == "edit" then
 			return
 		end
 
-		-- Support passing --file=config.toml directly to any backend action
+		local configurable = p.action.isConfigurable() and not _OPTIONS["help"] and not _OPTIONS["version"]
+
+		-- Support `--from=FILE` directly alongside any configurable backend action
+		if configurable and _OPTIONS["from"] and _OPTIONS["from"] ~= "" then
+			local srcToml = path.getabsolute(_OPTIONS["from"])
+			_MAIN_SCRIPT = srcToml
+			_MAIN_SCRIPT_DIR = path.getdirectory(srcToml)
+			if _OPTIONS["emit-lua"] then
+				if not p.init.generateFromToml(srcToml, { skipBackend = true }) then
+					os.exit(1)
+				end
+			end
+			if not p.init.applyTomlToBackend(srcToml) then
+				os.exit(1)
+			end
+			return
+		end
+
+		-- Support `--edit` / `--open-editor` chained directly with a backend action (e.g. `cmake-bns gmake --edit`)
+		if configurable and (_OPTIONS["edit"] or _OPTIONS["open-editor"]) then
+			local okEdit, editedPath = p.init.edit.runEdit({
+				configPath        = path.hasextension(_MAIN_SCRIPT, ".toml") and _MAIN_SCRIPT or nil,
+				skipBackendPrompt = true,
+			})
+			if not okEdit then
+				os.exit(1)
+			end
+			if editedPath and os.isfile(editedPath) then
+				_MAIN_SCRIPT = editedPath
+				_MAIN_SCRIPT_DIR = path.getdirectory(editedPath)
+			end
+		end
+
+		-- Parse cmake-bns.toml (or any --file=*.toml) directly and populate Premake's backend in memory
 		if _MAIN_SCRIPT and path.hasextension(_MAIN_SCRIPT, ".toml") and os.isfile(_MAIN_SCRIPT) then
-			if p.action.isConfigurable() and not _OPTIONS["help"] and not _OPTIONS["version"] then
-				local generatedLua = path.join(_MAIN_SCRIPT_DIR, "cmake-bns.lua")
-				local ok = p.init.generateFromToml(_MAIN_SCRIPT, {
-					outputPath  = generatedLua,
-					skipBackend = true,
-				})
+			if configurable then
+				local ok = p.init.applyTomlToBackend(_MAIN_SCRIPT)
 				if not ok then
 					os.exit(1)
 				end
-				_MAIN_SCRIPT = generatedLua
-				dofile(_MAIN_SCRIPT)
 			end
 			return
 		end
@@ -224,34 +260,50 @@
 			return
 		end
 
-		if p.action.isConfigurable() and not _OPTIONS["help"] and not _OPTIONS["version"] then
-			-- If cmake-bns.toml exists in the script directory, compile it to cmake-bns.lua automatically
-			local defaultToml = path.join(_MAIN_SCRIPT_DIR, "cmake-bns.toml")
-			if not os.isfile(defaultToml) then
-				local legacyToml = path.join(_MAIN_SCRIPT_DIR, "premake.toml")
-				if os.isfile(legacyToml) then
-					defaultToml = legacyToml
-				end
-			end
-			if os.isfile(defaultToml) then
-				local ok = p.init.generateFromToml(defaultToml, {
+		if configurable then
+			-- Support non-interactive `--auto`, `--import`, and `--blank` directly with a backend action
+			if _OPTIONS["blank"] then
+				local okBlank = p.init.writeBlankConfig({ outputPath = _MAIN_SCRIPT })
+				os.exit(okBlank and 0 or 1)
+			elseif _OPTIONS["auto"] or _OPTIONS["import"] then
+				local okImport, createdPath = p.init.importExistingBuild({
 					outputPath  = _MAIN_SCRIPT,
+					emitToml    = true,
 					skipBackend = true,
 				})
-				if not ok then
+				if not okImport then
 					os.exit(1)
 				end
-				dofile(_MAIN_SCRIPT)
+				_MAIN_SCRIPT = createdPath
+				if path.hasextension(createdPath, ".toml") then
+					if not p.init.applyTomlToBackend(createdPath) then
+						os.exit(1)
+					end
+				else
+					dofile(createdPath)
+				end
 				return
 			end
 
 			if _OPTIONS["init"] or (p.init and p.init.isInteractiveTerminal()) then
 				local shouldRun = _OPTIONS["init"]
+				local detected = nil
 				if not shouldRun then
-					io.write(string.format(
-						"No Premake script (%s) found. Launch interactive configuration wizard? [Y/n]: ",
-						path.getname(_MAIN_SCRIPT)
-					))
+					detected = p.init.buildscan and p.init.buildscan.detect(_MAIN_SCRIPT_DIR) or nil
+					local promptMsg
+					if detected then
+						promptMsg = string.format(
+							"No configuration (%s) found, but detected %s. Launch setup wizard to import? [Y/n]: ",
+							path.getname(_MAIN_SCRIPT),
+							detected.sourceLabel
+						)
+					else
+						promptMsg = string.format(
+							"No configuration (%s) found. Launch interactive configuration wizard? [Y/n]: ",
+							path.getname(_MAIN_SCRIPT)
+						)
+					end
+					io.write(promptMsg)
 					io.flush()
 					local ans = io.read("*l")
 					if ans then
@@ -261,14 +313,27 @@
 				end
 
 				if shouldRun then
-					local ok = p.init.runWizard({
-						outputPath = _MAIN_SCRIPT,
+					local ok, createdPath = p.init.runWizard({
+						outputPath        = _MAIN_SCRIPT,
 						skipBackendPrompt = true,
-						force = true,
+						force             = true,
+						detectedBuild     = detected,
 					})
-					if ok and os.isfile(_MAIN_SCRIPT) then
-						dofile(_MAIN_SCRIPT)
+					if not ok then
+						os.exit(1)
 					end
+					if createdPath and os.isfile(createdPath) then
+						_MAIN_SCRIPT = createdPath
+						if path.hasextension(createdPath, ".toml") then
+							if not p.init.applyTomlToBackend(createdPath) then
+								os.exit(1)
+							end
+						else
+							dofile(createdPath)
+						end
+					end
+				else
+					os.exit(1)
 				end
 			end
 		end
@@ -324,7 +389,7 @@
 			end
 
 			if p.action.isConfigurable() and not os.isfile(_MAIN_SCRIPT) then
-				print(string.format("No Premake script (%s) found!", path.getname(_MAIN_SCRIPT)))
+				print(string.format("No configuration (%s) found! Run 'cmake-bns init' to create one.", path.getname(_MAIN_SCRIPT)))
 				os.exit(1)
 			end
 		end

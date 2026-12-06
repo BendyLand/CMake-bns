@@ -1,19 +1,20 @@
 # cmake-bns
 
-> **Fork Notice:** `cmake-bns` is a custom fork of [**Premake 5 (`premake/premake-core`)**](https://github.com/premake/premake-core). It retains 100% of Premake's build-file generation backends (`gmake`, `ninja`, `vs2022`, `xcode4`, `codelite`, `compilecommands`, etc.) and Lua scripting engine while adding a **self-documenting TOML configuration front-end**, an **interactive `$EDITOR` setup wizard**, and an **existing CMake / Makefile importer**.
+> **Fork Notice:** `cmake-bns` is a custom fork of [**Premake 5 (`premake/premake-core`)**](https://github.com/premake/premake-core). It retains 100% of Premake's build-file generation backends (`gmake`, `ninja`, `vs2022`, `xcode4`, `codelite`, `compilecommands`, etc.) and Lua scripting engine while making **`cmake-bns.toml`** the primary, self-documenting project configuration—complete with an **interactive human-readable `edit` mode**, a **guided `$EDITOR` setup wizard**, and an **existing CMake / Makefile importer**.
 
 ---
 
 ## Overview
 
-Upstream Premake uses imperative Lua scripts to configure workspaces and targets. While flexible, writing a configuration from scratch typically requires looking up Premake's API documentation to know which fields are required, what valid values they accept, and how filters and usage requirements are structured.
+Upstream Premake uses imperative Lua scripts to configure workspaces and targets. While flexible, writing or updating a configuration typically requires looking up Premake's API documentation to know which fields are required, what valid values they accept, and how filters and usage requirements are structured.
 
-`cmake-bns` introduces a translation layer in front of Premake's existing backends (`cmake-bns init` / `cmake-bns.toml` -> `cmake-bns.lua`) so you never have to hunt through documentation to configure a C or C++ project:
+`cmake-bns` puts a clean, declarative **`cmake-bns.toml`** front-end in front of Premake's backends and populates the backend directly from `cmake-bns.toml` every time you generate build files:
 
-- **Guided `$EDITOR` Wizard (`git commit`-style):** Opens concise, staged TOML skeletons in your text editor (`$VISUAL` / `$EDITOR`) with inline comments showing valid choices, only prompting for optional stages (dependencies, compiler/platform overrides, build hooks) if you need them.
-- **Blank Self-Documenting Config (`--blank`):** Skip interactive prompts altogether and emit a single `cmake-bns.toml` clearly divided into `# --- REQUIRED ---` and `# --- OPTIONAL ---` sections with blank default placeholders.
-- **Existing Build System Import (`CMakeLists.txt` & `Makefile`):** Automatically parses existing Autotools/GNU `Makefile`s, `Makefile.am`, and `CMakeLists.txt` trees (or falls back to recursive C/C++ source/header scanning) to pre-populate targets, active sources, include paths, preprocessor defines, libraries, OS-specific link flags, and dialect/warning settings—even for optional fields whose interactive steps you skip.
-- **Direct Backend Execution:** Run any backend directly against `cmake-bns.toml` (e.g., `cmake-bns gmake` or `cmake-bns vs2022`), or compile `cmake-bns.toml` into a clean, idiomatic `cmake-bns.lua`.
+- **TOML-First Backend Pipeline:** `cmake-bns.toml` is the primary source of truth. Running `cmake-bns gmake`, `cmake-bns ninja`, or `cmake-bns vs2022` parses `cmake-bns.toml` and populates Premake's backend directly in memory—no intermediate `.lua` file required (though `--emit-lua` / `--from` can export one anytime).
+- **Interactive `edit` Mode (`cmake-bns edit`):** Update any part of an existing `cmake-bns.toml` (add/modify/remove targets, tweak C/C++ standards, incrementally `+add`/`-remove` libraries or defines, toggle sanitizers/LTO/warnings, or fill in a `--blank` config) through plain-English menus and numbered choices.
+- **Guided `$EDITOR` Wizard (`cmake-bns init`):** `git commit`-style staged TOML skeletons in `$VISUAL` / `$EDITOR` with inline comments showing valid choices, only prompting for optional stages if you need them.
+- **Blank Self-Documenting Config (`cmake-bns init --blank`):** Skip interactive prompts and emit a single `cmake-bns.toml` divided into `# --- REQUIRED ---` and `# --- OPTIONAL ---` sections.
+- **Existing Build System Import (`CMakeLists.txt` & `Makefile`):** Automatically parses Autotools/GNU `Makefile`s, `Makefile.am`, and `CMakeLists.txt` trees (or falls back to recursive C/C++ source/header scanning) to pre-populate targets, sources, includes, defines, libraries, OS link flags, and dialect/warning settings.
 
 ---
 
@@ -38,7 +39,7 @@ If you modify any `.lua` files under `src/`, re-embed them and rebuild:
 make -C build/bootstrap config=release
 ```
 
-Run the test suite (including the TOML parser, wizard, and importer tests):
+Run the test suite:
 
 ```bash
 ./bin/release/cmake-bns test
@@ -48,55 +49,44 @@ Run the test suite (including the TOML parser, wizard, and importer tests):
 
 ## Usage & Workflows
 
-### 1. Interactive `$EDITOR` Wizard
-
-Run `cmake-bns init` (alias `cmake-bns wizard`) in your project root:
+### 1. Create a Configuration (`cmake-bns init`)
 
 ```bash
+# Guided $EDITOR wizard (writes cmake-bns.toml):
 cmake-bns init
-# Or generate build files immediately after finishing setup:
-cmake-bns init --backend=gmake
+
+# Or skip interactive prompts and write a blank template:
+cmake-bns init --blank
+
+# Or import an existing CMakeLists.txt / Makefile into cmake-bns.toml:
+cmake-bns init --import
 ```
 
-1. **Project Discovery:** Scans the directory for an existing `CMakeLists.txt` or `Makefile` (extracting targets, sources, includes, defines, links, and compiler flags), falling back to a recursive C/C++ source/header scan (or blank placeholders in an empty directory).
-2. **Step 1 (Required):** Opens a minimal TOML skeleton in `$EDITOR` for `[workspace]` and `[[targets]]`. Validation errors re-open the file with an inline error banner at the top (similar to `visudo`) so no edits are lost.
-3. **Steps 2–4 (Optional `[y/N]` Prompts):**
-   - **Step 2:** External libraries, link directories, OS-specific libraries, & `PUBLIC` exports (`public_includes`, `public_defines`).
-   - **Step 3:** Compiler warnings, sanitizers, LTO, RTTI/exceptions, custom flags, & per-OS defines.
-   - **Step 4:** Precompiled headers, pre/post-build commands, & working directory / debugger arguments.
-   - *(Any optional settings discovered from an existing CMake/Makefile are automatically preserved even if you answer `N` to skip these steps.)*
-4. **Output:** Emits a clean `cmake-bns.lua` and optionally runs your chosen backend (`gmake`, `ninja`, `vs2022`, `xcode4`, etc.).
+### 2. Update a Configuration Interactively (`cmake-bns edit`)
 
-### 2. Single-File Blank Template (`cmake-bns.toml`)
-
-To skip interactive prompts and fill out a single declarative file by hand:
+Run `cmake-bns edit` (aliases: `configure`, `config`) anytime to update `cmake-bns.toml` via human-readable prompts:
 
 ```bash
-cmake-bns init --blank
+cmake-bns edit
+# Or edit and immediately regenerate native build files:
+cmake-bns edit --backend=gmake
 ```
 
-This creates `cmake-bns.toml` with `# --- REQUIRED ---` fields at the top and `# --- OPTIONAL ---` fields below. Once filled in, either run any backend directly (which auto-detects `cmake-bns.toml` and generates `cmake-bns.lua` + build files):
+- Press `Enter` at any prompt to keep the current value.
+- Pick enums (`exe` / `static_lib` / `shared_lib`, `c17` / `c++20`, warning levels, RTTI/exceptions) by number.
+- Update lists incrementally with `+item` / `-item` (e.g. `+pthread +m -ssl`) or replace them with a comma/space-separated list.
+- Also works directly on an unfilled `cmake-bns init --blank` file by guiding you through the missing required fields first.
+
+### 3. Generate Native Build Files
+
+Because `cmake-bns.toml` is parsed directly as the primary configuration, invoke any Premake backend in your project directory:
 
 ```bash
 cmake-bns gmake
-```
-
-Or explicitly generate `cmake-bns.lua` from a TOML file:
-
-```bash
-cmake-bns init --from=cmake-bns.toml --backend=ninja
-```
-
-### 3. Importing an Existing CMake or Makefile Project
-
-To convert an existing `CMakeLists.txt` or `Makefile` / `Makefile.am` project without interactive prompts:
-
-```bash
-# Write a pre-populated cmake-bns.toml for inspection/tweaking:
-cmake-bns init --import
-
-# Or generate cmake-bns.lua and native build files directly in one step:
-cmake-bns init --auto --backend=gmake --force
+cmake-bns ninja
+cmake-bns vs2022
+cmake-bns xcode4
+cmake-bns compilecommands
 ```
 
 ---
@@ -105,40 +95,24 @@ cmake-bns init --auto --backend=gmake --force
 
 | Flag / Action | Description |
 | :--- | :--- |
-| `cmake-bns init` (or `wizard`) | Launch the interactive `$EDITOR` TOML wizard in the current directory. |
+| `cmake-bns init` (or `wizard`) | Launch the interactive `$EDITOR` TOML wizard to create `cmake-bns.toml`. |
+| `cmake-bns edit` (or `configure`) | Interactively update `cmake-bns.toml` via human-readable menus and prompts. |
 | `--blank` | Skip interactive prompts and write a blank `cmake-bns.toml` with `# --- REQUIRED ---` and `# --- OPTIONAL ---` sections. |
 | `--import` | Parse existing `CMakeLists.txt` / `Makefile` structure and write a pre-populated `cmake-bns.toml` without prompts. |
-| `--auto` | Non-interactively scan `CMakeLists.txt` / `Makefile` (or directory sources) and emit `cmake-bns.lua` directly. |
-| `--from=FILE` | Non-interactively validate `FILE` (e.g. `cmake-bns.toml`) and emit `cmake-bns.lua`. |
-| `--backend=ACTION` | Immediately invoke backend `ACTION` (e.g. `gmake`, `ninja`, `vs2022`, `xcode4`, `compilecommands`) after generating `cmake-bns.lua`. |
-| `--editor=CMD` | Override `$CMAKE_BNS_EDITOR` / `$VISUAL` / `$EDITOR` for interactive TOML editing. |
-| `--force` | Overwrite an existing `cmake-bns.lua` or `cmake-bns.toml` without confirmation. |
-| `--file=FILE.toml` | Pass a `.toml` configuration directly to any action (e.g. `cmake-bns --file=custom.toml gmake`). |
-| `--init` | Run the interactive wizard first if `cmake-bns.lua` is missing before executing a backend action. |
+| `--auto` | Non-interactively scan `CMakeLists.txt` / `Makefile` (or directory sources) and write `cmake-bns.toml` (combine with `--backend=ACTION` to build in one step). |
+| `--open-editor` | Open `cmake-bns.toml` directly in `$EDITOR` with validation retry during `cmake-bns edit`. |
+| `--emit-lua` | Also write a standalone `cmake-bns.lua` script alongside `cmake-bns.toml`. |
+| `--from=FILE` | Export a standalone `cmake-bns.lua` script from `FILE` (e.g. `cmake-bns.toml`). |
+| `--backend=ACTION` | Immediately invoke backend `ACTION` (`gmake`, `ninja`, `vs2022`, `xcode4`, `compilecommands`) after `init` or `edit`. |
+| `--editor=CMD` | Override `$CMAKE_BNS_EDITOR` / `$VISUAL` / `$EDITOR` for TOML editor steps. |
+| `--force` | Overwrite an existing `cmake-bns.toml` or `cmake-bns.lua` without confirmation. |
+| `--file=FILE` | Pass a custom `.toml` or `.lua` configuration file to any action. |
 
 ---
 
 ## Upstream Premake Compatibility
 
 Full compatibility with Lua project scripts (`cmake-bns.lua`, with automatic fallback to `premake5.lua` / `premake4.lua` for subprojects) and Premake modules is preserved:
-
-```lua
-workspace "MyWorkspace"
-    configurations { "Debug", "Release" }
-
-project "MyProject"
-    kind "ConsoleApp"
-    language "C++"
-    files { "**.h", "**.cpp" }
-
-    filter { "configurations:Debug" }
-        defines { "DEBUG" }
-        symbols "On"
-
-    filter { "configurations:Release" }
-        defines { "NDEBUG" }
-        optimize "On"
-```
 
 * **Upstream Repository:** [github.com/premake/premake-core](https://github.com/premake/premake-core)
 * **Upstream Documentation:** [premake.github.io/docs](https://premake.github.io/docs/)

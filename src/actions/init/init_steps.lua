@@ -67,19 +67,42 @@
 	}
 
 	steps.ARCHS = {
-		["x86_64"]    = "x86_64",
-		["x64"]       = "x86_64",
-		["amd64"]     = "x86_64",
-		["x86"]       = "x86",
-		["win32"]     = "x86",
-		["arm64"]     = "AARCH64",
-		["aarch64"]   = "AARCH64",
-		["arm"]       = "ARM",
-		["riscv64"]   = "riscv64",
-		["universal"] = "universal",
-		["wasm32"]    = "wasm32",
-		["wasm64"]    = "wasm64",
+		["x86_64"]      = "x86_64",
+		["x64"]         = "x86_64",
+		["amd64"]       = "x86_64",
+		["x86"]         = "x86",
+		["i386"]        = "x86",
+		["i686"]        = "x86",
+		["win32"]       = "x86",
+		["arm64"]       = "AARCH64",
+		["aarch64"]     = "AARCH64",
+		["arm"]         = "ARM",
+		["riscv64"]     = "RISCV64",
+		["loongarch64"] = "loongarch64",
+		["ppc"]         = "ppc",
+		["ppc64"]       = "ppc64",
+		["ppc64le"]     = "ppc64",
+		["e2k"]         = "e2k",
+		["mips64el"]    = "mips64el",
+		["universal"]   = "universal",
+		["wasm32"]      = "wasm32",
+		["wasm64"]      = "wasm64",
 	}
+
+	function steps.formatArchForToml(arch)
+		local low = tostring(arch or "x86_64"):lower()
+		if low == "aarch64" then return "arm64" end
+		if low == "amd64" or low == "x64" then return "x86_64" end
+		if low == "i386" or low == "i686" or low == "win32" then return "x86" end
+		if low == "ppc64le" then return "ppc64" end
+		if steps.ARCHS[low] then return low end
+		return "x86_64"
+	end
+
+	function steps.detectHostArchKey()
+		local raw = os.hostarch and os.hostarch() or "x86_64"
+		return steps.formatArchForToml(raw)
+	end
 
 	steps.WARNINGS = {
 		["off"]        = "Off",
@@ -172,7 +195,10 @@
 			for _, m in ipairs(iwks.modes or { "Debug", "Release" }) do
 				table.insert(modes, m:lower())
 			end
-			archs = iwks.archs or { "x86_64" }
+			archs = {}
+			for _, a in ipairs(iwks.archs or { "x86_64" }) do
+				table.insert(archs, steps.formatArchForToml(a))
+			end
 			targetEntries = {}
 			for _, it in ipairs(imported.step1.targets or {}) do
 				table.insert(targetEntries, {
@@ -357,6 +383,7 @@
 			table.insert(targets, {
 				name       = tname,
 				rawType    = rawType,
+				langKey    = rawLang,
 				kind       = kind,
 				language   = langInfo and langInfo.language or nil,
 				cdialect   = langInfo and langInfo.cdialect or nil,
@@ -1170,36 +1197,114 @@
 		if not imported then
 			return nil, nil, nil
 		end
+
+		local newTargets = step1.targets or {}
+		local oldTargets = (imported.step1 and imported.step1.targets) or {}
+
 		local validTargets = {}
-		for _, t in ipairs(step1.targets or {}) do
+		local targetKindByName = {}
+		for _, t in ipairs(newTargets) do
 			validTargets[t.name] = true
+			targetKindByName[t.name] = t.kind
 		end
 
-		local function filterByTarget(map)
+		local oldTargetSet = {}
+		for _, ot in ipairs(oldTargets) do
+			oldTargetSet[ot.name] = ot
+		end
+
+		-- Infer oldName -> newName mappings when targets were renamed during Step 1 editing
+		local renameOldToNew = {}
+		local renameNewToOld = {}
+
+		if #oldTargets == 1 and #newTargets == 1 and oldTargets[1].name ~= newTargets[1].name then
+			renameOldToNew[oldTargets[1].name] = newTargets[1].name
+			renameNewToOld[newTargets[1].name] = oldTargets[1].name
+		else
+			local function sourcesKey(srcList)
+				local copy = table.shallowcopy(srcList or {})
+				table.sort(copy)
+				return table.concat(copy, "\n")
+			end
+
+			local unmatchedOldBySrc = {}
+			for _, ot in ipairs(oldTargets) do
+				if not validTargets[ot.name] then
+					local sk = sourcesKey(ot.sources)
+					if sk ~= "" and unmatchedOldBySrc[sk] == nil then
+						unmatchedOldBySrc[sk] = ot.name
+					elseif sk ~= "" then
+						unmatchedOldBySrc[sk] = false -- ambiguous
+					end
+				end
+			end
+
+			for _, nt in ipairs(newTargets) do
+				if not oldTargetSet[nt.name] then
+					local sk = sourcesKey(nt.sources)
+					local matchedOld = unmatchedOldBySrc[sk]
+					if matchedOld and matchedOld ~= false and not renameOldToNew[matchedOld] then
+						renameOldToNew[matchedOld] = nt.name
+						renameNewToOld[nt.name]    = matchedOld
+					end
+				end
+			end
+		end
+
+		local function remapByTarget(map, predicate)
 			local out = {}
-			for k, v in pairs(map or {}) do
-				if validTargets[k] then
-					out[k] = v
+			for _, nt in ipairs(newTargets) do
+				local tname = nt.name
+				local srcKey = (map and map[tname] ~= nil) and tname or renameNewToOld[tname]
+				if srcKey and map and map[srcKey] ~= nil then
+					if not predicate or predicate(nt) then
+						out[tname] = table.deepcopy(map[srcKey])
+					end
 				end
 			end
 			return out
 		end
 
-		local s2 = imported.step2 and {
-			exports     = filterByTarget(imported.step2.exports),
-			deps        = filterByTarget(imported.step2.deps),
-			subprojects = imported.step2.subprojects or {},
-		} or nil
+		local function isLibTarget(t)
+			return t.kind == "StaticLib" or t.kind == "SharedLib" or t.kind == "None"
+		end
+
+		local function isRunnableTarget(t)
+			return t.kind == "ConsoleApp" or t.kind == "WindowedApp"
+		end
+
+		local s2 = nil
+		if imported.step2 then
+			local remappedDeps = remapByTarget(imported.step2.deps)
+			-- Update renamed sibling links and prune deleted sibling target links
+			for tname, dep in pairs(remappedDeps) do
+				local cleanedLinks = {}
+				for _, lnk in ipairs(dep.links or {}) do
+					local resolved = renameOldToNew[lnk] or lnk
+					local wasRemovedSibling = oldTargetSet[lnk] ~= nil and not validTargets[resolved]
+					if not wasRemovedSibling and resolved ~= tname and not table.contains(cleanedLinks, resolved) then
+						table.insert(cleanedLinks, resolved)
+					end
+				end
+				dep.links = cleanedLinks
+			end
+
+			s2 = {
+				exports     = remapByTarget(imported.step2.exports, isLibTarget),
+				deps        = remappedDeps,
+				subprojects = imported.step2.subprojects or {},
+			}
+		end
 
 		local s3 = imported.step3 and {
 			compiler        = imported.step3.compiler or {},
 			platforms       = imported.step3.platforms or {},
-			targetOverrides = filterByTarget(imported.step3.targetOverrides),
+			targetOverrides = remapByTarget(imported.step3.targetOverrides),
 		} or nil
 
 		local s4 = imported.step4 and {
-			debug = filterByTarget(imported.step4.debug),
-			hooks = filterByTarget(imported.step4.hooks),
+			debug = remapByTarget(imported.step4.debug, isRunnableTarget),
+			hooks = remapByTarget(imported.step4.hooks),
 		} or nil
 
 		return s2, s3, s4
@@ -1224,10 +1329,9 @@
 
 
 ---
--- Render a single-file `cmake-bns.toml` pre-populated with all required and
--- optional fields extracted from an existing CMake/Makefile build structure.
+-- Render a unified, self-documenting `cmake-bns.toml` from validated wizard state.
 ---
-	function steps.renderImportedConfig(state, sourceLabel)
+	function steps.renderUnifiedConfig(state, sourceLabel)
 		local s1 = state.step1
 		local s2 = state.step2 or { exports = {}, deps = {}, subprojects = {} }
 		local s3 = state.step3 or { compiler = {}, platforms = {}, targetOverrides = {} }
@@ -1238,12 +1342,22 @@
 			table.insert(modes, m:lower())
 		end
 
+		local archs = {}
+		for _, a in ipairs(s1.workspace.archs or { "x86_64" }) do
+			table.insert(archs, steps.formatArchForToml(a))
+		end
+
+		local headerTitle = sourceLabel
+			and ("# CMAKE-BNS PROJECT CONFIGURATION (IMPORTED FROM " .. sourceLabel:upper() .. ")")
+			or "# CMAKE-BNS PROJECT CONFIGURATION"
+
 		local lines = {
 			"# =============================================================================",
-			"# CMAKE-BNS PROJECT CONFIGURATION (IMPORTED FROM " .. (sourceLabel or "EXISTING BUILD"):upper() .. ")",
+			headerTitle,
 			"#",
-			"# Generate cmake-bns.lua : cmake-bns init --from=cmake-bns.toml",
-			"# Or build directly      : cmake-bns gmake   (or ninja, vs2022, xcode4)",
+			"# Update interactively : cmake-bns edit",
+			"# Generate build files : cmake-bns gmake   (or ninja, vs2022, xcode4, compilecommands)",
+			"# Export Lua script    : cmake-bns init --from=cmake-bns.toml",
 			"# =============================================================================",
 			"",
 			"[workspace]",
@@ -1253,7 +1367,7 @@
 			"# --- OPTIONAL ---",
 			"build_dir   = " .. toml.formatString(s1.workspace.buildDir or "build"),
 			"modes       = " .. toml.formatStringArray(modes),
-			"archs       = " .. toml.formatStringArray(s1.workspace.archs or { "x86_64" }),
+			"archs       = " .. toml.formatStringArray(archs),
 			"subprojects = " .. toml.formatStringArray(s2.subprojects or {}),
 			"",
 			"# =============================================================================",
@@ -1343,3 +1457,5 @@
 		table.insert(lines, "")
 		return table.concat(lines, "\n")
 	end
+
+	steps.renderImportedConfig = steps.renderUnifiedConfig

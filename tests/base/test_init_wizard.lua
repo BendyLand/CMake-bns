@@ -8,12 +8,14 @@
 	local p = premake
 	local init = p.init
 	local real_io_open = io.open
+	local real_os_writefile_ifnotequal = os.writefile_ifnotequal
 
 	local tmpRoot
 
 
 	function suite.setup()
 		io.open = real_io_open
+		os.writefile_ifnotequal = real_os_writefile_ifnotequal
 		p.api.reset()
 		tmpRoot = path.join(os.getcwd(), ".tmp_init_wizard_test_" .. tostring(math.random(100000, 999999)))
 		os.mkdir(tmpRoot)
@@ -194,15 +196,12 @@ lto_in_release = true
 		test.istrue(ok)
 		test.isequal(3, editorCalls) -- Step 4 was skipped as requested
 		test.istrue(os.isfile(outFile))
-		test.isequal("cmake-bns.lua", path.getname(outFile))
+		test.isequal("cmake-bns.toml", path.getname(outFile))
 
-		-- Execute the generated cmake-bns.lua and run Premake's real Oven + Validator
+		-- Populate Premake's backend directly from cmake-bns.toml in memory and run Oven + Validator
 		p.api.reset()
 		p.action.set("gmake")
-		local prevDir = os.getcwd()
-		os.chdir(tmpRoot)
-		dofile(outFile)
-		os.chdir(prevDir)
+		test.istrue(init.applyTomlToBackend(outFile))
 
 		p.oven.bake()
 		p.container.validate(p.api.rootContainer())
@@ -320,7 +319,7 @@ target_compile_definitions(mathlib PUBLIC MATH_SIMD=1)
 		local idx = 0
 		local editorCalls = 0
 
-		local ok, luaPath = init.runWizard({
+		local ok, tomlPath = init.runWizard({
 			workDir      = tmpRoot,
 			force        = true,
 			promptReader = function() idx = idx + 1; return answers[idx] or "" end,
@@ -329,13 +328,11 @@ target_compile_definitions(mathlib PUBLIC MATH_SIMD=1)
 
 		test.istrue(ok)
 		test.isequal(1, editorCalls) -- Only Step 1 editor opened!
+		test.isequal("cmake-bns.toml", path.getname(tomlPath))
 
 		p.api.reset()
 		p.action.set("gmake")
-		local prevDir = os.getcwd()
-		os.chdir(tmpRoot)
-		dofile(luaPath)
-		os.chdir(prevDir)
+		test.istrue(init.applyTomlToBackend(tomlPath))
 
 		p.oven.bake()
 		p.container.validate(p.api.rootContainer())
@@ -405,4 +402,364 @@ mytool: $(OBJS)
 		test.istrue(table.contains(cfg.links, "m"))
 		test.istrue(table.contains(cfg.links, "pthread"))
 		test.isequal(2, #cfg.files) -- exact 2 .c files from OBJS, NOT unused_win32.c!
+	end
+
+
+	function suite.tomlFirst_directBackendExecutionPopulatesWithoutLuaFile()
+		io.writefile(path.join(tmpRoot, "src/main.cpp"), "int main() { return 0; }\n")
+		local tomlPath = path.join(tmpRoot, "cmake-bns.toml")
+		io.writefile(tomlPath, [=[
+[workspace]
+name = "DirectTomlApp"
+build_dir = "build"
+modes = ["debug", "release"]
+archs = ["x86_64"]
+
+[[targets]]
+name = "runner"
+type = "exe"
+lang = "c++20"
+sources = ["src/**.cpp"]
+]=])
+
+		local ok, err = init.runBackend("gmake", tomlPath)
+		test.istrue(ok)
+		test.isnil(err)
+		-- Build files generated directly from cmake-bns.toml with NO intermediate cmake-bns.lua!
+		test.istrue(os.isfile(path.join(tmpRoot, "build/Makefile")))
+		test.isfalse(os.isfile(path.join(tmpRoot, "cmake-bns.lua")))
+	end
+
+
+	function suite.editMode_updatesExistingTomlViaHumanReadablePrompts()
+		io.writefile(path.join(tmpRoot, "src/main.cpp"), "int main() { return 0; }\n")
+		io.writefile(path.join(tmpRoot, "libs/core/core.cpp"), "int core() { return 42; }\n")
+		io.writefile(path.join(tmpRoot, "libs/core/include/core.hpp"), "#pragma once\nint core();\n")
+
+		local tomlPath = path.join(tmpRoot, "cmake-bns.toml")
+		io.writefile(tomlPath, [=[
+[workspace]
+name = "InitialApp"
+build_dir = "build"
+modes = ["debug", "release"]
+archs = ["x86_64"]
+
+[[targets]]
+name = "app"
+type = "exe"
+lang = "c++17"
+sources = ["src/**.cpp"]
+links = ["m"]
+]=])
+
+		-- Drive interactive `cmake-bns edit` menu:
+		-- 1) [3] Add a new target:
+		--      name="corelib", type="3" (static_lib), lang="5" (c++20),
+		--      sources="libs/core/**.cpp", includes="libs/core/include", links="", public_includes="libs/core/include"
+		-- 2) [2] Edit target -> select "1" (app) -> [1] Core settings:
+		--      name="" (keep), type="" (keep), lang="5" (upgrade to c++20)
+		--    then [3] Libraries & exports:
+		--      links="+corelib +pthread" (incremental add!), lib_dirs="", linux_links="", windows_links="", macos_links=""
+		--    then "b" (back to main menu)
+		-- 3) [6] Compiler & platform options:
+		--      warnings="5" (extra), -Werror="y", LTO="y", sanitizers="address",
+		--      rtti="" (default), exceptions="" (default), static_runtime="", OS overrides="n"
+		-- 4) "s" (save & finish), "" (skip backend prompt)
+		local script = {
+			"3",
+			"corelib", "3", "5", "libs/core/**.cpp", "libs/core/include", "", "libs/core/include",
+			"2",
+			"1",
+			"1", "", "", "5",
+			"3", "+corelib +pthread", "", "", "", "",
+			"b",
+			"6",
+			"5", "y", "y", "address", "", "", "", "n",
+			"s", ""
+		}
+		local idx = 0
+		local okEdit, savedPath = p.init.edit.runEdit({
+			workDir      = tmpRoot,
+			promptReader = function()
+				idx = idx + 1
+				return script[idx]
+			end,
+		})
+
+		test.istrue(okEdit)
+		test.isequal(tomlPath, savedPath)
+
+		-- Verify saved cmake-bns.toml round-trips directly into Premake's backend
+		p.api.reset()
+		p.action.set("gmake")
+		test.istrue(init.applyTomlToBackend(savedPath))
+		p.oven.bake()
+		p.container.validate(p.api.rootContainer())
+
+		local wks = p.global.getWorkspace("InitialApp")
+		test.isnotnil(wks)
+		local corePrj = p.workspace.findproject(wks, "corelib")
+		local appPrj  = p.workspace.findproject(wks, "app")
+		test.isnotnil(corePrj)
+		test.isnotnil(appPrj)
+		test.isequal("StaticLib", corePrj.kind)
+
+		local appDbg = p.project.getconfig(appPrj, "Debug", "x86_64")
+		test.isequal("C++20", appDbg.cppdialect)
+		test.isequal("Extra", appDbg.warnings)
+		test.istrue(table.contains(appDbg.links, "m"))
+		test.istrue(table.contains(appDbg.links, "corelib"))
+		test.istrue(table.contains(appDbg.links, "pthread"))
+		test.istrue(table.contains(appDbg.includedirs, path.join(tmpRoot, "libs/core/include")))
+	end
+
+
+	function suite.editMode_fillsBlankTemplateRequiredFieldsThenSaves()
+		io.writefile(path.join(tmpRoot, "src/hello.c"), "int main(void) { return 0; }\n")
+		local okBlank, blankPath = init.writeBlankConfig({
+			workDir        = tmpRoot,
+			force          = true,
+			nonInteractive = true,
+		})
+		test.istrue(okBlank)
+
+		-- Opening `edit` on an unfilled `--blank` template immediately prompts for missing required fields:
+		-- Workspace: name="HelloC", build_dir="" (keep "build"), modes="" (keep debug, release), archs="" (keep x86_64), subprojects=""
+		-- Target[1]: name="hello", type="1" (exe), lang="2" (c17), sources="src/**.c"
+		-- Main menu: "s" (save), "" (skip backend)
+		local answers = {
+			"HelloC", "", "", "", "",
+			"hello", "1", "2", "src/**.c",
+			"s", ""
+		}
+		local idx = 0
+		local okEdit = p.init.edit.runEdit({
+			workDir      = tmpRoot,
+			promptReader = function()
+				idx = idx + 1
+				return answers[idx]
+			end,
+		})
+		test.istrue(okEdit)
+
+		p.api.reset()
+		p.action.set("gmake")
+		test.istrue(init.applyTomlToBackend(blankPath))
+		p.oven.bake()
+		p.container.validate(p.api.rootContainer())
+
+		local wks = p.global.getWorkspace("HelloC")
+		test.isnotnil(wks)
+		local prj = p.workspace.findproject(wks, "hello")
+		test.isnotnil(prj)
+		local cfg = p.project.getconfig(prj, "Debug", "x86_64")
+		test.isequal("C17", cfg.cdialect)
+	end
+
+
+	function suite.scanner_ignoresCommentsAuxTestDirsAndClassifiesWinMain()
+		-- Library source mentions `main()` in comments, string literals, and member calls
+		io.writefile(path.join(tmpRoot, "src/engine.cpp"), [=[
+// Initialize engine from main(int argc, char** argv)
+/* Typical caller: int main() */
+const char* msg = "failed inside int main()";
+struct Runner { int main() { return 0; } };
+int run_engine() { Runner r; return r.main(); }
+]=])
+		io.writefile(path.join(tmpRoot, "include/engine.h"), "#pragma once\nint run_engine();\n")
+		-- Auxiliary test & CLion build dirs have real `int main()` that must not pollute primary target
+		io.writefile(path.join(tmpRoot, "tests/test_engine.cpp"), "int main() { return 0; }\n")
+		io.writefile(path.join(tmpRoot, "examples/demo.cpp"), "int main() { return 0; }\n")
+		io.writefile(path.join(tmpRoot, "cmake-build-debug/CompilerId.cpp"), "int main() { return 0; }\n")
+
+		local scan = init.scanner.scanDirectory(tmpRoot)
+		test.istrue(scan.found)
+		test.isequal("static_lib", scan.targetType)
+		test.isequal(1, scan.sourceCount)
+		test.isequal(1, scan.headerCount)
+		test.isequal({ "include/**.h", "src/**.cpp" }, scan.sources)
+		test.isequal({ "include" }, scan.includes)
+
+		-- Verify WinMain entry point is classified as `gui`
+		local guiRoot = path.join(tmpRoot, "win_gui")
+		io.writefile(path.join(guiRoot, "src/win_app.cpp"), "int __stdcall WinMain(void* hInst, void* hPrev, char* cmd, int show) { return 0; }\n")
+		local guiScan = init.scanner.scanDirectory(guiRoot)
+		test.istrue(guiScan.found)
+		test.isequal("gui", guiScan.targetType)
+	end
+
+
+	function suite.buildscan_makefileSubdirsWildcardPatsubstAndAutomakePrefixes()
+		io.writefile(path.join(tmpRoot, "common.mk"), "COMMON_DEFS = -DUSE_COMMON_MK=1\n")
+		io.writefile(path.join(tmpRoot, "Makefile"), [=[
+PACKAGE_NAME = MultiMakePkg
+include common.mk
+CPPFLAGS = $(COMMON_DEFS)
+SUBDIRS = lib src tests
+]=])
+		io.writefile(path.join(tmpRoot, "lib/Makefile"), [=[
+SRCS := $(wildcard *.c)
+OBJS := $(patsubst %.c,%.o,$(SRCS))
+
+.PHONY: clean
+libcore.a: $(OBJS)
+	ar rcs $@ $(OBJS)
+]=])
+		io.writefile(path.join(tmpRoot, "src/Makefile"), [=[
+bin_PROGRAMS = runner
+runner_SOURCES = cli.c
+runner_OBJECTS = runner-cli.$(OBJEXT)
+runner_CFLAGS = -Wall -Wextra -Werror -Wno-unused-function
+runner_LDADD = ../lib/libcore.a -lm
+]=])
+		io.writefile(path.join(tmpRoot, "lib/core.c"), "int core_fn(void) { return 7; }\n")
+		io.writefile(path.join(tmpRoot, "src/cli.c"), "int core_fn(void); int main(void) { return core_fn(); }\n")
+		io.writefile(path.join(tmpRoot, "tests/Makefile"), "bin_PROGRAMS = ignored_test\nignored_test_SOURCES = t.c\n")
+		io.writefile(path.join(tmpRoot, "tests/t.c"), "int main(void) { return 0; }\n")
+
+		local imported = init.buildscan.detect(tmpRoot)
+		test.isnotnil(imported)
+		test.isequal("MultiMakePkg", imported.step1.workspace.name)
+		test.isequal(2, #imported.step1.targets)
+		test.isequal("core", imported.step1.targets[1].name)
+		test.isequal("static_lib", imported.step1.targets[1].rawType)
+		test.isequal({ "lib/core.c" }, imported.step1.targets[1].sources)
+
+		test.isequal("runner", imported.step1.targets[2].name)
+		test.isequal("exe", imported.step1.targets[2].rawType)
+		test.isequal({ "src/cli.c" }, imported.step1.targets[2].sources)
+		test.istrue(table.contains(imported.step2.deps.runner.links, "core"))
+		test.istrue(table.contains(imported.step2.deps.runner.links, "m"))
+		test.istrue(table.contains(imported.step3.targetOverrides.runner.defines, "USE_COMMON_MK=1"))
+		test.istrue(table.contains(imported.step3.targetOverrides.runner.compilerFlags, "-Werror"))
+		test.isequal(0, #imported.step3.targetOverrides.runner.linkerFlags)
+	end
+
+
+	function suite.buildscan_cmakeCrossPlatformBranchesPropertiesAndImportedTargets()
+		io.writefile(path.join(tmpRoot, "CMakeLists.txt"), [=[
+cmake_minimum_required(VERSION 3.20)
+project(CrossPlatformSuite VERSION 1.0 LANGUAGES CXX)
+
+add_library(core_impl STATIC src/core.cpp)
+add_library(MySuite::core ALIAS core_impl)
+
+add_executable(client src/main.cpp)
+set_target_properties(client PROPERTIES
+    CXX_STANDARD 20
+    CXX_EXTENSIONS OFF
+    INTERPROCEDURAL_OPTIMIZATION ON
+)
+target_compile_options(client PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wextra -Werror>)
+target_link_libraries(client PRIVATE
+    MySuite::core
+    ZLIB::ZLIB
+    OpenSSL::SSL
+    nlohmann_json::nlohmann_json
+    ${CMAKE_DL_LIBS}
+)
+
+if(WIN32)
+    add_compile_definitions(WIN32_LEAN_AND_MEAN)
+    target_sources(client PRIVATE src/plat_win32.cpp)
+    target_link_libraries(client PRIVATE ws2_32)
+elseif(APPLE)
+    target_sources(client PRIVATE src/plat_mac.cpp)
+    target_link_libraries(client PRIVATE "-framework Cocoa")
+else()
+    target_sources(client PRIVATE src/plat_linux.cpp)
+    target_link_libraries(client PRIVATE pthread)
+endif()
+]=])
+		io.writefile(path.join(tmpRoot, "src/core.cpp"), "int core() { return 1; }\n")
+		io.writefile(path.join(tmpRoot, "src/main.cpp"), "int main() { return 0; }\n")
+		io.writefile(path.join(tmpRoot, "src/plat_win32.cpp"), "int plat() { return 1; }\n")
+		io.writefile(path.join(tmpRoot, "src/plat_mac.cpp"), "int plat() { return 2; }\n")
+		io.writefile(path.join(tmpRoot, "src/plat_linux.cpp"), "int plat() { return 3; }\n")
+
+		local imported = init.buildscan.detect(tmpRoot)
+		test.isnotnil(imported)
+		test.isequal("CrossPlatformSuite", imported.step1.workspace.name)
+		test.isequal(2, #imported.step1.targets)
+
+		local clientTarget = imported.step1.targets[2]
+		test.isequal("client", clientTarget.name)
+		test.isequal("c++20", clientTarget.langKey)
+		-- On Linux host, only plat_linux.cpp is added (never plat_win32.cpp or plat_mac.cpp)
+		if os.istarget("linux") then
+			test.istrue(table.contains(clientTarget.sources, "src/plat_linux.cpp"))
+			test.isfalse(table.contains(clientTarget.sources, "src/plat_win32.cpp"))
+			test.isfalse(table.contains(clientTarget.sources, "src/plat_mac.cpp"))
+		end
+
+		-- Cross-platform OS link branches & imported targets are all preserved
+		local cdeps = imported.step2.deps.client
+		test.istrue(table.contains(cdeps.links, "core_impl"))
+		test.istrue(table.contains(cdeps.links, "z"))
+		test.istrue(table.contains(cdeps.links, "ssl"))
+		test.istrue(table.contains(cdeps.windowsLinks, "ws2_32"))
+		test.istrue(table.contains(cdeps.macosLinks, "Cocoa.framework"))
+		test.istrue(table.contains(cdeps.linuxLinks, "pthread"))
+		test.istrue(table.contains(cdeps.linuxLinks, "dl"))
+		test.istrue(table.contains(imported.step3.platforms.windows.defines, "WIN32_LEAN_AND_MEAN"))
+	end
+
+
+	function suite.reconcileImportedState_preservesDataAcrossTargetRenameAndPrunesDeletedSibling()
+		local imported = {
+			step1 = {
+				workspace = { name = "Demo", buildDir = "build", modes = { "Debug", "Release" }, archs = { "x86_64" } },
+				targets = {
+					{ name = "old_lib", rawType = "static_lib", kind = "StaticLib", sources = { "lib/a.c" }, includes = { "lib" } },
+					{ name = "dead_lib", rawType = "static_lib", kind = "StaticLib", sources = { "dead/d.c" }, includes = {} },
+					{ name = "old_app", rawType = "exe", kind = "ConsoleApp", sources = { "src/main.c" }, includes = {} },
+				}
+			},
+			step2 = {
+				exports = {
+					old_lib  = { publicIncludes = { "lib" }, publicDefines = { "LIB_API=1" } },
+					dead_lib = { publicIncludes = { "dead" }, publicDefines = {} },
+				},
+				deps = {
+					old_lib  = { links = {}, systemIncludes = {}, libDirs = {}, windowsLinks = {}, linuxLinks = {}, macosLinks = {} },
+					dead_lib = { links = {}, systemIncludes = {}, libDirs = {}, windowsLinks = {}, linuxLinks = {}, macosLinks = {} },
+					old_app  = { links = { "old_lib", "dead_lib", "m" }, systemIncludes = {}, libDirs = {}, windowsLinks = {}, linuxLinks = {}, macosLinks = {} },
+				},
+				subprojects = {},
+			},
+			step3 = {
+				compiler = {},
+				platforms = {},
+				targetOverrides = {
+					old_app = { defines = { "KEEP_ME=1" }, excludeSources = {}, compilerFlags = { "-Wall" }, linkerFlags = {} },
+				},
+			},
+			step4 = { debug = {}, hooks = {} },
+		}
+
+		-- User renames `old_lib` -> `new_lib`, `old_app` -> `new_app`, and deletes `dead_lib` in Step 1
+		local editedStep1, errs = init.steps.validateStep1(p.toml.parse([=[
+[workspace]
+name = "Demo"
+
+[[targets]]
+name = "new_lib"
+type = "static_lib"
+lang = "c17"
+sources = ["lib/a.c"]
+
+[[targets]]
+name = "new_app"
+type = "exe"
+lang = "c17"
+sources = ["src/main.c"]
+]=]))
+		test.isnil(errs)
+
+		local s2, s3 = init.steps.reconcileImportedState(editedStep1, imported)
+		test.isnotnil(s2.exports.new_lib)
+		test.isequal({ "LIB_API=1" }, s2.exports.new_lib.publicDefines)
+		test.isnil(s2.exports.dead_lib)
+		test.isequal({ "new_lib", "m" }, s2.deps.new_app.links)
+		test.isequal({ "KEEP_ME=1" }, s3.targetOverrides.new_app.defines)
 	end
