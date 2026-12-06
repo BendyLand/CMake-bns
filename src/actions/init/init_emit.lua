@@ -225,8 +225,25 @@
 			emitCall(lines, 1, "objdir", wks.buildDir .. "/obj/%{cfg.platform}/%{cfg.buildcfg}/" .. t.name)
 
 			if #t.sources > 0 then
+				local expandedSources = {}
+				for _, srcItem in ipairs(t.sources) do
+					local trimmed = srcItem:gsub("/+$", "")
+					local hasGlob = srcItem:find("*", 1, true) ~= nil
+					local hasExt  = path.getname(trimmed):find(".", 1, true) ~= nil
+					if not hasGlob and (srcItem:endswith("/") or (not hasExt and trimmed ~= "")) then
+						local dirPrefix = (trimmed == ".") and "" or (trimmed .. "/")
+						local dirExts = (t.language == "C")
+							and { "**.c", "**.h" }
+							or { "**.c", "**.cpp", "**.cc", "**.cxx", "**.h", "**.hpp", "**.hh", "**.hxx" }
+						for _, ge in ipairs(dirExts) do
+							table.insert(expandedSources, dirPrefix .. ge)
+						end
+					else
+						table.insert(expandedSources, srcItem)
+					end
+				end
 				table.insert(lines, "")
-				emitList(lines, 1, "files", t.sources)
+				emitList(lines, 1, "files", expandedSources)
 			end
 			emitList(lines, 1, "removefiles", tovr.excludeSources)
 			emitList(lines, 1, "includedirs", t.includes)

@@ -223,34 +223,112 @@
 	end
 
 
-	-- Returns "exe" (console main/wmain), "gui" (WinMain/wWinMain), or nil
-	local function classifyEntryPoint(filepath)
+	-- Curated mapping from unambiguous system / third-party `<header>` includes to linker inputs
+	local SYSTEM_HEADER_LIB_MAP = {
+		["pthread.h"]          = { linux = "pthread" },
+		["thread"]             = { linux = "pthread" },
+		["dlfcn.h"]            = { linux = "dl" },
+		["math.h"]             = { cOnlyLinux = "m" },
+		["zlib.h"]             = { all = "z" },
+		["bzlib.h"]            = { all = "bz2" },
+		["lzma.h"]             = { all = "lzma" },
+		["zstd.h"]             = { all = "zstd" },
+		["curl/curl.h"]        = { all = "curl" },
+		["openssl/ssl.h"]      = { all = { "ssl", "crypto" } },
+		["openssl/crypto.h"]   = { all = "crypto" },
+		["openssl/evp.h"]      = { all = "crypto" },
+		["sqlite3.h"]          = { all = "sqlite3" },
+		["png.h"]              = { all = "png" },
+		["jpeglib.h"]          = { all = "jpeg" },
+		["expat.h"]            = { all = "expat" },
+		["ncurses.h"]          = { all = "ncurses" },
+		["curses.h"]           = { all = "ncurses" },
+		["readline/readline.h"]= { all = "readline" },
+		["uv.h"]               = { all = "uv" },
+		["SDL2/SDL.h"]         = { all = "SDL2" },
+		["SDL3/SDL.h"]         = { all = "SDL3" },
+		["GLFW/glfw3.h"]       = { all = "glfw" },
+		["vulkan/vulkan.h"]    = { windows = "vulkan-1", linux = "vulkan", macos = "vulkan" },
+		["GL/gl.h"]            = { windows = "opengl32", linux = "GL", macos = "OpenGL.framework" },
+		["OpenGL/gl.h"]        = { macos = "OpenGL.framework" },
+		["winsock2.h"]         = { windows = "ws2_32" },
+		["ws2tcpip.h"]         = { windows = "ws2_32" },
+		["winhttp.h"]          = { windows = "winhttp" },
+		["wininet.h"]          = { windows = "wininet" },
+		["mmsystem.h"]         = { windows = "winmm" },
+		["d3d11.h"]            = { windows = "d3d11" },
+		["d3d12.h"]            = { windows = "d3d12" },
+		["dxgi.h"]             = { windows = "dxgi" },
+		["dbghelp.h"]          = { windows = "dbghelp" },
+		["bcrypt.h"]           = { windows = "bcrypt" },
+	}
+
+
+	local function appendUnique(list, item)
+		if item and item ~= "" and not table.contains(list, item) then
+			table.insert(list, item)
+		end
+	end
+
+
+	-- Inspect a C/C++ source or header file (<= 256 KB) in a single pass to extract:
+	--   1) entryKind ("exe" | "gui" | nil) for compilable source files
+	--   2) quoted `#include "..."` directives (for automatic non-standard include root solving)
+	--   3) angled `#include <...>` and `#pragma comment(lib, "...")` directives (for library inference)
+	local function inspectSourceOrHeader(filepath, checkEntry)
+		local info = {
+			entryKind      = nil,
+			quotedIncludes = {},
+			angledIncludes = {},
+			pragmaLibs     = {},
+		}
 		local st = os.stat(filepath)
 		if st and st.size and st.size > 262144 then
-			return nil
+			return info
 		end
 		local f = io.open(filepath, "rb")
 		if not f then
-			return nil
+			return info
 		end
 		local content = f:read("*a")
 		f:close()
-		if not content or not (content:find("main", 1, true) or content:find("WinMain", 1, true)) then
-			return nil
+		if not content or content == "" then
+			return info
 		end
 
-		local topLevel = extractTopLevelDeclarations(stripCommentsAndLiterals(content))
-		if hasStandaloneFunctionToken(topLevel, "main")
-			or hasStandaloneFunctionToken(topLevel, "wmain")
-			or hasStandaloneFunctionToken(topLevel, "SDL_main") then
-			return "exe"
+		for qInc in content:gmatch('#%s*include%s*"([^"]+)"') do
+			appendUnique(info.quotedIncludes, qInc:gsub("\\", "/"))
 		end
-		if hasStandaloneFunctionToken(topLevel, "WinMain")
-			or hasStandaloneFunctionToken(topLevel, "wWinMain") then
-			return "gui"
+		for aInc in content:gmatch("#%s*include%s*<([^>]+)>") do
+			appendUnique(info.angledIncludes, aInc:gsub("\\", "/"))
 		end
-		return nil
+		for pLib in content:gmatch('#%s*pragma%s+comment%s*%(%s*lib%s*,%s*"([^"]+)"%s*%)') do
+			local stem = path.getname(pLib:gsub("\\", "/")):gsub("%.[lL][iI][bB]$", "")
+			appendUnique(info.pragmaLibs, stem)
+		end
+
+		if checkEntry and (content:find("main", 1, true) or content:find("WinMain", 1, true)) then
+			local topLevel = extractTopLevelDeclarations(stripCommentsAndLiterals(content))
+			if hasStandaloneFunctionToken(topLevel, "main")
+				or hasStandaloneFunctionToken(topLevel, "wmain")
+				or hasStandaloneFunctionToken(topLevel, "SDL_main") then
+				info.entryKind = "exe"
+			elseif hasStandaloneFunctionToken(topLevel, "WinMain")
+				or hasStandaloneFunctionToken(topLevel, "wWinMain") then
+				info.entryKind = "gui"
+			end
+		end
+
+		return info
 	end
+
+
+	-- Returns "exe" (console main/wmain), "gui" (WinMain/wWinMain), or nil
+	local function classifyEntryPoint(filepath)
+		return inspectSourceOrHeader(filepath, true).entryKind
+	end
+
+	scanner.classifyFileEntryPoint = classifyEntryPoint
 
 
 	local function sanitizeIdentifier(name)
@@ -281,6 +359,11 @@
 			rootExts            = {},
 			subdirExts          = {},
 			includeDirs         = {},
+			headerRelPaths      = {},
+			sourceFiles         = {}, -- { rel = ..., isCpp = bool, entryKind = nil|"exe"|"gui" }
+			quotedIncludeRefs   = {}, -- { fromDir = ..., inc = ... }
+			angledIncludes      = {},
+			pragmaLibs          = {},
 			hasCpp              = false,
 			hasC                = false,
 			hasCompilableSource = false,
@@ -289,6 +372,85 @@
 			sourceCount         = 0,
 			headerCount         = 0,
 		}
+	end
+
+
+	local function solveMissingIncludeDirs(rootDir, bucket)
+		if #bucket.quotedIncludeRefs == 0 or #bucket.headerRelPaths == 0 then
+			return
+		end
+		for _, ref in ipairs(bucket.quotedIncludeRefs) do
+			local incSpec = ref.inc:gsub("^%./", "")
+			local satisfied = false
+
+			-- 1) Relative to the including file's own directory
+			local localCand = (ref.fromDir == "." or ref.fromDir == "")
+				and incSpec
+				or (ref.fromDir .. "/" .. incSpec)
+			if os.isfile(path.join(rootDir, localCand)) then
+				satisfied = true
+			end
+
+			-- 2) Relative to any already-collected include directory
+			if not satisfied then
+				for incDir, _ in pairs(bucket.includeDirs) do
+					local cand = (incDir == ".") and incSpec or (incDir .. "/" .. incSpec)
+					if os.isfile(path.join(rootDir, cand)) then
+						satisfied = true
+						break
+					end
+				end
+			end
+
+			-- 3) Fallback: find a discovered header ending with `incSpec` and add its prefix root!
+			if not satisfied then
+				local suffix = "/" .. incSpec
+				for _, hdrRel in ipairs(bucket.headerRelPaths) do
+					if hdrRel == incSpec then
+						bucket.includeDirs["."] = true
+						break
+					elseif hdrRel:endswith(suffix) then
+						local prefixDir = hdrRel:sub(1, #hdrRel - #suffix)
+						if prefixDir ~= "" then
+							bucket.includeDirs[prefixDir] = true
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+
+
+	local function inferDepsFromIncludes(bucket)
+		local deps = {
+			links          = {},
+			systemIncludes = {},
+			libDirs        = {},
+			windowsLinks   = {},
+			linuxLinks     = {},
+			macosLinks     = {},
+		}
+		for _, aInc in ipairs(bucket.angledIncludes) do
+			local spec = SYSTEM_HEADER_LIB_MAP[aInc] or SYSTEM_HEADER_LIB_MAP[aInc:lower()]
+			if spec then
+				if type(spec.all) == "table" then
+					for _, l in ipairs(spec.all) do appendUnique(deps.links, l) end
+				elseif spec.all then
+					appendUnique(deps.links, spec.all)
+				end
+				if spec.cOnlyLinux and not bucket.hasCpp then
+					appendUnique(deps.linuxLinks, spec.cOnlyLinux)
+				end
+				if spec.linux   then appendUnique(deps.linuxLinks, spec.linux) end
+				if spec.windows then appendUnique(deps.windowsLinks, spec.windows) end
+				if spec.macos   then appendUnique(deps.macosLinks, spec.macos) end
+			end
+		end
+		for _, pLib in ipairs(bucket.pragmaLibs) do
+			appendUnique(deps.windowsLinks, pLib)
+		end
+		return deps
 	end
 
 
@@ -327,6 +489,17 @@
 
 							if isCppSrc or isCSrc or isHdr then
 								local bucket = (topDir and AUXILIARY_TOP_DIRS[topDir:lower()]) and aux or primary
+								local inspected = inspectSourceOrHeader(childAbs, isCppSrc or isCSrc)
+
+								for _, qInc in ipairs(inspected.quotedIncludes) do
+									table.insert(bucket.quotedIncludeRefs, { fromDir = relDir, inc = qInc })
+								end
+								for _, aInc in ipairs(inspected.angledIncludes) do
+									appendUnique(bucket.angledIncludes, aInc)
+								end
+								for _, pLib in ipairs(inspected.pragmaLibs) do
+									appendUnique(bucket.pragmaLibs, pLib)
+								end
 
 								if isCppSrc or isCppHdr then
 									bucket.hasCpp = true
@@ -337,16 +510,20 @@
 								if isCppSrc or isCSrc then
 									bucket.hasCompilableSource = true
 									bucket.sourceCount = bucket.sourceCount + 1
-									if not bucket.hasConsoleMain then
-										local entryKind = classifyEntryPoint(childAbs)
-										if entryKind == "exe" then
-											bucket.hasConsoleMain = true
-										elseif entryKind == "gui" then
-											bucket.hasGuiMain = true
-										end
+									local entryKind = inspected.entryKind
+									if entryKind == "exe" then
+										bucket.hasConsoleMain = true
+									elseif entryKind == "gui" then
+										bucket.hasGuiMain = true
 									end
+									table.insert(bucket.sourceFiles, {
+										rel       = childRel,
+										isCpp     = isCppSrc == true,
+										entryKind = entryKind,
+									})
 								else
 									bucket.headerCount = bucket.headerCount + 1
+									table.insert(bucket.headerRelPaths, childRel)
 								end
 
 								if not topDir then
@@ -399,6 +576,9 @@
 			}
 		end
 
+		-- Solve any `#include "..."` references pointing into nested header directories
+		solveMissingIncludeDirs(rootDir, chosen)
+
 		-- Build deterministic glob list
 		local sources = {}
 
@@ -440,17 +620,160 @@
 		end
 
 		local folderName = path.getname(rootDir)
-		local targetName = sanitizeIdentifier(folderName)
-		local hostArch = (p.init.steps and p.init.steps.detectHostArchKey)
+		local wksName    = sanitizeIdentifier(folderName)
+		local targetName = wksName
+		local hostArch   = (p.init.steps and p.init.steps.detectHostArchKey)
 			and p.init.steps.detectHostArchKey()
 			or "x86_64"
+
+		-- Synthesize full wizard state when multiple entry-point files exist OR `#include <...>` inferred libraries!
+		local mainSources = {}
+		local sharedSources = {}
+		for _, sf in ipairs(chosen.sourceFiles) do
+			if sf.entryKind then
+				table.insert(mainSources, sf)
+			else
+				table.insert(sharedSources, sf)
+			end
+		end
+		table.sort(mainSources, function(a, b) return a.rel < b.rel end)
+		table.sort(sharedSources, function(a, b) return a.rel < b.rel end)
+
+		local inferredDeps = inferDepsFromIncludes(chosen)
+		local hasInferredDeps = (#inferredDeps.links > 0 or #inferredDeps.linuxLinks > 0
+			or #inferredDeps.windowsLinks > 0 or #inferredDeps.macosLinks > 0)
+
+		local inferredState = nil
+		if p.init.steps and (#mainSources > 1 or hasInferredDeps) then
+			local normArchCanonical = p.init.steps.ARCHS[hostArch] or "x86_64"
+			local stateTargets = {}
+			local stateDeps = {}
+			local stateExports = {}
+			local usedTargetNames = {}
+
+			local function uniqueTargetName(base)
+				local clean = sanitizeIdentifier(base)
+				if not usedTargetNames[clean:lower()] then
+					usedTargetNames[clean:lower()] = true
+					return clean
+				end
+				local suffix = 2
+				while usedTargetNames[(clean .. "_" .. tostring(suffix)):lower()] do
+					suffix = suffix + 1
+				end
+				local final = clean .. "_" .. tostring(suffix)
+				usedTargetNames[final:lower()] = true
+				return final
+			end
+
+			if #mainSources > 1 then
+				local sharedLibName = nil
+				if #sharedSources > 0 then
+					sharedLibName = uniqueTargetName(wksName .. "_common")
+					local sharedSrcList = {}
+					local sharedHasCpp = false
+					for _, sf in ipairs(sharedSources) do
+						table.insert(sharedSrcList, sf.rel)
+						if sf.isCpp then sharedHasCpp = true end
+					end
+					for _, hr in ipairs(chosen.headerRelPaths) do
+						table.insert(sharedSrcList, hr)
+					end
+					local sharedLangKey = (sharedHasCpp or chosen.hasCpp) and "c++20" or "c17"
+					local sharedMeta = p.init.steps.LANGUAGES[sharedLangKey]
+					table.insert(stateTargets, {
+						name       = sharedLibName,
+						rawType    = "static_lib",
+						kind       = "StaticLib",
+						langKey    = sharedLangKey,
+						language   = sharedMeta.language,
+						cdialect   = sharedMeta.cdialect,
+						cppdialect = sharedMeta.cppdialect,
+						sources    = sharedSrcList,
+						includes   = table.shallowcopy(includes),
+					})
+					if #includes > 0 then
+						stateExports[sharedLibName] = {
+							publicIncludes = table.shallowcopy(includes),
+							publicDefines  = {},
+						}
+					end
+					stateDeps[sharedLibName] = table.deepcopy(inferredDeps)
+				end
+
+				for _, mf in ipairs(mainSources) do
+					local baseStem = path.getbasename(mf.rel)
+					if baseStem:lower() == "main" or baseStem:lower() == "winmain" then
+						local parentDir = path.getname(path.getdirectory(mf.rel))
+						if parentDir and parentDir ~= "." and parentDir ~= "" and parentDir:lower() ~= "src" then
+							baseStem = parentDir
+						end
+					end
+					local exeName = uniqueTargetName(baseStem)
+					local exeLangKey = (mf.isCpp or chosen.hasCpp) and "c++20" or "c17"
+					local exeMeta = p.init.steps.LANGUAGES[exeLangKey]
+					local exeKind = p.init.steps.TARGET_TYPES[mf.entryKind] or "ConsoleApp"
+
+					table.insert(stateTargets, {
+						name       = exeName,
+						rawType    = mf.entryKind,
+						kind       = exeKind,
+						langKey    = exeLangKey,
+						language   = exeMeta.language,
+						cdialect   = exeMeta.cdialect,
+						cppdialect = exeMeta.cppdialect,
+						sources    = { mf.rel },
+						includes   = table.shallowcopy(includes),
+					})
+
+					local exeDeps = table.deepcopy(inferredDeps)
+					if sharedLibName then
+						table.insert(exeDeps.links, 1, sharedLibName)
+					end
+					stateDeps[exeName] = exeDeps
+				end
+			else
+				local langMeta = p.init.steps.LANGUAGES[lang]
+				table.insert(stateTargets, {
+					name       = targetName,
+					rawType    = targetType,
+					kind       = p.init.steps.TARGET_TYPES[targetType] or "ConsoleApp",
+					langKey    = lang,
+					language   = langMeta.language,
+					cdialect   = langMeta.cdialect,
+					cppdialect = langMeta.cppdialect,
+					sources    = table.shallowcopy(sources),
+					includes   = table.shallowcopy(includes),
+				})
+				stateDeps[targetName] = inferredDeps
+			end
+
+			inferredState = {
+				step1 = {
+					workspace = {
+						name     = wksName,
+						buildDir = "build",
+						modes    = { "Debug", "Release" },
+						archs    = { normArchCanonical },
+					},
+					targets = stateTargets,
+				},
+				step2 = {
+					exports     = stateExports,
+					deps        = stateDeps,
+					subprojects = {},
+				},
+				step3 = { compiler = {}, platforms = {}, targetOverrides = {} },
+				step4 = { debug = {}, hooks = {} },
+			}
+		end
 
 		return {
 			found         = true,
 			rootDir       = rootDir,
 			sourceCount   = chosen.sourceCount,
 			headerCount   = chosen.headerCount,
-			workspaceName = sanitizeIdentifier(folderName),
+			workspaceName = wksName,
 			targetName    = targetName,
 			targetType    = targetType,
 			lang          = lang,
@@ -459,5 +782,6 @@
 			buildDir      = "build",
 			modes         = { "debug", "release" },
 			archs         = { hostArch },
+			inferredState = inferredState,
 		}
 	end

@@ -1032,8 +1032,12 @@
 				doc = edit.stateToModel(imported)
 			else
 				local scan = p.init.scanner.scanDirectory(workDir)
-				local step1Raw = p.toml.parse(steps.renderStep1(scan))
-				doc = edit.tomlToModel(step1Raw)
+				if scan.inferredState then
+					doc = edit.stateToModel(scan.inferredState)
+				else
+					local step1Raw = p.toml.parse(steps.renderStep1(scan))
+					doc = edit.tomlToModel(step1Raw)
+				end
 			end
 		end
 
@@ -1157,28 +1161,7 @@
 						return true, tomlPath
 					end
 
-					local backend = opts.backend or _OPTIONS["backend"]
-					if not backend or backend == "" then
-						local ans = readLine(
-							"Generate build files now? Enter backend (gmake, ninja, vs2022, xcode4, compilecommands) or press Enter to skip: ",
-							reader
-						)
-						if ans then
-							backend = trim(ans)
-						end
-					end
-
-					if backend and backend ~= "" then
-						local okB, errB = p.init.runBackend(backend, tomlPath)
-						if not okB then
-							p.error("%s", errB)
-							return false
-						end
-					else
-						print("Done. Run `cmake-bns gmake`, `cmake-bns ninja`, or `cmake-bns vs2022` anytime to build from cmake-bns.toml.")
-					end
-
-					return true, tomlPath
+					return p.init.promptOrRunBackend(tomlPath, opts, reader)
 				end
 			elseif cmd == "q" or cmd == "quit" then
 				if opts.confirmQuit == false or askBool("Discard unsaved changes and exit?", false, reader) then

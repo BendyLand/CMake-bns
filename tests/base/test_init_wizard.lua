@@ -763,3 +763,164 @@ sources = ["src/main.c"]
 		test.isequal({ "new_lib", "m" }, s2.deps.new_app.links)
 		test.isequal({ "KEEP_ME=1" }, s3.targetOverrides.new_app.defines)
 	end
+
+
+	function suite.buildscan_cascadesThroughMesonVcxprojCompileCommandsAndCMakeMacros()
+		-- 1) Meson (`meson.build`) fallback
+		local mesonDir = path.join(tmpRoot, "meson_proj")
+		io.writefile(path.join(mesonDir, "meson.build"), [=[
+project('meson_demo', 'c', default_options : ['c_std=c11', 'warning_level=3', 'werror=true'])
+inc = include_directories('include')
+zlib_dep = dependency('zlib')
+util_lib = static_library('util', 'src/util.c', include_directories : inc)
+executable('demo_cli', 'src/main.c', include_directories : inc, link_with : [util_lib], dependencies : [zlib_dep])
+]=])
+		io.writefile(path.join(mesonDir, "include/util.h"), "int util(void);\n")
+		io.writefile(path.join(mesonDir, "src/util.c"), "int util(void) { return 42; }\n")
+		io.writefile(path.join(mesonDir, "src/main.c"), "#include \"util.h\"\nint main(void) { return util(); }\n")
+
+		local mesonState = init.buildscan.detect(mesonDir)
+		test.isnotnil(mesonState)
+		test.isequal("meson_demo", mesonState.step1.workspace.name)
+		test.isequal(2, #mesonState.step1.targets)
+		test.isequal("c11", mesonState.step1.targets[2].langKey)
+		test.isequal("Extra", mesonState.step3.compiler.warnings)
+		test.istrue(mesonState.step3.compiler.warningsAsErrors)
+		test.istrue(table.contains(mesonState.step2.deps.demo_cli.links, "util"))
+		test.istrue(table.contains(mesonState.step2.deps.demo_cli.links, "z"))
+
+		-- 2) Visual Studio (`.vcxproj`) fallback
+		local vsDir = path.join(tmpRoot, "vs_proj")
+		io.writefile(path.join(vsDir, "App.vcxproj"), [=[
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <ConfigurationType>Application</ConfigurationType>
+    <LanguageStandard>stdcpp20</LanguageStandard>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir)inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32;APP_FEATURE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>ws2_32.lib;kernel32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="src\main.cpp" />
+    <ClInclude Include="inc\app.hpp" />
+  </ItemGroup>
+</Project>
+]=])
+		io.writefile(path.join(vsDir, "src/main.cpp"), "int main() { return 0; }\n")
+		io.writefile(path.join(vsDir, "inc/app.hpp"), "#pragma once\n")
+
+		local vsState = init.buildscan.detect(vsDir)
+		test.isnotnil(vsState)
+		test.isequal("App", vsState.step1.targets[1].name)
+		test.isequal("c++20", vsState.step1.targets[1].langKey)
+		test.istrue(table.contains(vsState.step1.targets[1].includes, "inc"))
+		test.istrue(table.contains(vsState.step3.targetOverrides.App.defines, "APP_FEATURE=1"))
+		test.istrue(table.contains(vsState.step2.deps.App.windowsLinks, "ws2_32"))
+		test.isfalse(table.contains(vsState.step2.deps.App.windowsLinks, "kernel32"))
+
+		-- 3) compile_commands.json fallback
+		local ccDir = path.join(tmpRoot, "cc_proj")
+		io.writefile(path.join(ccDir, "src/app.cpp"), "int main() { return 0; }\n")
+		io.writefile(path.join(ccDir, "build/compile_commands.json"), string.format([=[
+[
+  {
+    "directory": "%s",
+    "command": "clang++ -std=c++23 -DFROM_COMPDB=1 -Icustom_inc -c src/app.cpp -o build/app.o",
+    "file": "src/app.cpp"
+  }
+]
+]=], ccDir:gsub("\\", "/")))
+
+		local ccState = init.buildscan.detect(ccDir)
+		test.isnotnil(ccState)
+		test.isequal("exe", ccState.step1.targets[1].rawType)
+		test.isequal("c++23", ccState.step1.targets[1].langKey)
+		test.istrue(table.contains(ccState.step3.targetOverrides.cc_proj.defines, "FROM_COMPDB=1"))
+		test.istrue(table.contains(ccState.step1.targets[1].includes, "custom_inc"))
+
+		-- 4) CMake custom user `macro(...)` wrapper around add_executable
+		local macroDir = path.join(tmpRoot, "cmake_macro")
+		io.writefile(path.join(macroDir, "CMakeLists.txt"), [=[
+project(MacroSuite)
+macro(define_my_tool tool_name)
+    add_executable(${tool_name} ${ARGN})
+    target_compile_definitions(${tool_name} PRIVATE MACRO_DEFINED=1)
+endmacro()
+define_my_tool(custom_cli src/cli.cpp)
+]=])
+		io.writefile(path.join(macroDir, "src/cli.cpp"), "int main() { return 0; }\n")
+
+		local macroState = init.buildscan.detect(macroDir)
+		test.isnotnil(macroState)
+		test.isequal("custom_cli", macroState.step1.targets[1].name)
+		test.istrue(table.contains(macroState.step3.targetOverrides.custom_cli.defines, "MACRO_DEFINED=1"))
+	end
+
+
+	function suite.scanner_solvesNestedIncludesInfersLibsAndSplitsMultipleMains()
+		local multiDir = path.join(tmpRoot, "multi_net")
+		io.writefile(path.join(multiDir, "vendor/proto/nested/wire.h"), "#pragma once\nint wire_ping(void);\n")
+		io.writefile(path.join(multiDir, "src/wire.c"), "#include \"wire.h\"\n#include <math.h>\nint wire_ping(void) { return 0; }\n")
+		io.writefile(path.join(multiDir, "src/client.c"), "#include \"wire.h\"\n#include <pthread.h>\n#include <zlib.h>\nint main(void) { return wire_ping(); }\n")
+		io.writefile(path.join(multiDir, "src/server.c"), "#include \"wire.h\"\n#include <pthread.h>\nint main(void) { return wire_ping(); }\n")
+
+		local okImport, tomlPath = init.importExistingBuild({
+			workDir     = multiDir,
+			emitToml    = true,
+			skipBackend = true,
+			force       = true,
+		})
+		test.istrue(okImport)
+
+		local state = init.loadTomlState(tomlPath)
+		test.isnotnil(state)
+		-- Automatically created 3 targets: shared `multi_net_common` static_lib + `client` exe + `server` exe!
+		test.isequal(3, #state.step1.targets)
+		test.isequal("multi_net_common", state.step1.targets[1].name)
+		test.isequal("StaticLib", state.step1.targets[1].kind)
+		test.isequal("client", state.step1.targets[2].name)
+		test.isequal("server", state.step1.targets[3].name)
+		-- Solved `#include "wire.h"` -> `vendor/proto/nested`!
+		test.istrue(table.contains(state.step1.targets[1].includes, "vendor/proto/nested"))
+		-- Inferred `<zlib.h>`, `<pthread.h>`, `<math.h>` + sibling `multi_net_common` link!
+		test.istrue(table.contains(state.step2.deps.client.links, "multi_net_common"))
+		test.istrue(table.contains(state.step2.deps.client.links, "z"))
+		test.istrue(table.contains(state.step2.deps.client.linuxLinks, "pthread"))
+		test.istrue(table.contains(state.step2.deps.client.linuxLinks, "m"))
+	end
+
+
+	function suite.minimalForgivingToml_infersOmittedFieldsAndExpandsDirectorySources()
+		local minDir = path.join(tmpRoot, "minimal_app")
+		io.writefile(path.join(minDir, "src/hello.cpp"), "int main() { return 0; }\n")
+		local tomlPath = path.join(minDir, "cmake-bns.toml")
+		-- Ultra-minimal 2-line TOML with scalar string directory source and omitted workspace/name/type/lang!
+		io.writefile(tomlPath, [=[
+[[targets]]
+sources = "src"
+]=])
+
+		p.api.reset()
+		p.action.set("gmake")
+		test.istrue(init.applyTomlToBackend(tomlPath))
+		p.oven.bake()
+		p.container.validate(p.api.rootContainer())
+
+		local wks = nil
+		for w in p.global.eachWorkspace() do wks = w; break end
+		test.isnotnil(wks)
+		local prj = wks.projects[1]
+		test.isnotnil(prj)
+		test.isequal("ConsoleApp", prj.kind)
+		test.isequal("C++", prj.language)
+		local cfg = nil
+		for c in p.project.eachconfig(prj) do cfg = c; break end
+		test.isnotnil(cfg)
+		test.isequal(1, #cfg.files)
+	end

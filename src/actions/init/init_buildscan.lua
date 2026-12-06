@@ -751,10 +751,19 @@
 		end
 		tok = tok:gsub("^%./", "")
 		if tok:find("@", 1, true) then
-			-- Autoconf @PLATFORM@ placeholder when Makefile.am hasn't been configured
+			-- Autoconf placeholders when Makefile.in / Makefile.am hasn't been configured yet
 			local hostOs = os.target()
 			if hostOs == "macosx" then hostOs = "darwin" end
+			local relRoot = path.getrelative(baseDir, rootDir)
+			if relRoot == "" then relRoot = "." end
 			tok = tok:gsub("@PLATFORM@", hostOs)
+				:gsub("@OBJEXT@", "o")
+				:gsub("@EXEEXT@", "")
+				:gsub("@srcdir@", ".")
+				:gsub("@top_srcdir@", relRoot)
+				:gsub("@builddir@", ".")
+				:gsub("@top_builddir@", relRoot)
+			tok = tok:gsub("^%./", "")
 			if tok:find("@", 1, true) then
 				return nil
 			end
@@ -1146,6 +1155,21 @@
 						end
 					end
 
+					-- GNU Make implicit rule fallback (`myprog:` with no explicit .o/.c deps -> `myprog.c` / `src/myprog.c`)
+					if #sources == 0 then
+						local stemName = path.getname(tname):gsub("%.exe$", "")
+						for _, dirPrefix in ipairs({ "", "src/", "source/" }) do
+							for _, candExt in ipairs(SOURCE_CANDIDATE_EXTS) do
+								local candRel = normalizeRelPath(rootDir, baseDir, dirPrefix .. stemName .. candExt)
+								if candRel and os.isfile(path.join(rootDir, candRel)) then
+									appendUnique(sources, candRel)
+									break
+								end
+							end
+							if #sources > 0 then break end
+						end
+					end
+
 					if #sources > 0 then
 						local recipeText = expandMakeExpr(table.concat(r.recipes, " "), vars, rootDir, baseDir, 0)
 						local ttype = "exe"
@@ -1172,6 +1196,40 @@
 							sources = sources,
 							bucket  = rBucket,
 						})
+					end
+				end
+			end
+
+			-- Implicit `all: prog1 prog2` fallback (GNU Make built-in `%: %.c` / `%: %.cpp` with no per-binary rule)
+			if #targets == 0 then
+				for _, r in ipairs(rules) do
+					local rName = expandMakeExpr(r.target, vars, rootDir, baseDir, 0):match("^%s*(.-)%s*$")
+					if rName == "all" or rName == "default" then
+						local depsExpanded = expandMakeExpr(r.deps, vars, rootDir, baseDir, 0)
+						for _, dtok in ipairs(buildscan.tokenizeShellWords(depsExpanded)) do
+							local stemName = path.getname(dtok):gsub("%.exe$", "")
+							if stemName ~= "" and not phonySet[stemName] then
+								for _, dirPrefix in ipairs({ "", "src/", "source/" }) do
+									local matchedSrc = nil
+									for _, candExt in ipairs(SOURCE_CANDIDATE_EXTS) do
+										local candRel = normalizeRelPath(rootDir, baseDir, dirPrefix .. stemName .. candExt)
+										if candRel and os.isfile(path.join(rootDir, candRel)) then
+											matchedSrc = candRel
+											break
+										end
+									end
+									if matchedSrc then
+										table.insert(targets, {
+											name    = stemName,
+											type    = "exe",
+											sources = { matchedSrc },
+											bucket  = createFlagBucket(),
+										})
+										break
+									end
+								end
+							end
+						end
 					end
 				end
 			end
@@ -1244,7 +1302,8 @@
 		end
 
 		local wksName = getExpanded("PACKAGE_NAME")
-		if wksName == "" then wksName = getExpanded("PACKAGE") end
+		if wksName == "" or wksName:find("@", 1, true) then wksName = getExpanded("PACKAGE") end
+		if wksName:find("@", 1, true) then wksName = "" end
 
 		return {
 			wksName     = wksName,
@@ -1254,15 +1313,46 @@
 	end
 
 
+	local function hasMeaningfulBucketFlags(b)
+		if not b then return false end
+		return #b.defines > 0 or #b.includes > 0 or #b.systemIncludes > 0
+			or #b.libDirs > 0 or #b.links > 0 or #b.linuxLinks > 0
+			or #b.windowsLinks > 0 or #b.macosLinks > 0 or #b.compilerFlags > 0
+			or #b.linkerFlags > 0 or #b.sanitizers > 0 or b.lang ~= nil
+			or b.warnings ~= nil or b.warningsAsErrors == true
+	end
+
+
 	function buildscan.parseMakefile(makefilePath, rootDir)
 		rootDir = path.getabsolute(rootDir or path.getdirectory(makefilePath))
 		local data = parseMakefileData(makefilePath, rootDir, {})
-		if not data or #data.targets == 0 then
+		if not data then
 			return nil
 		end
 
 		local targets = data.targets
 		local globalFlags = data.globalFlags
+
+		-- Hybrid fallback: if a Makefile has dynamic shell/eval rules that yielded 0 static targets,
+		-- combine its discovered compiler/linker flags with directory source scanning instead of losing flags!
+		if #targets == 0 and hasMeaningfulBucketFlags(globalFlags) and p.init.scanner then
+			local scan = p.init.scanner.scanDirectory(rootDir)
+			if scan and scan.found and #scan.sources > 0 then
+				table.insert(targets, {
+					name    = (data.wksName ~= "" and data.wksName) or scan.targetName,
+					type    = scan.targetType or "exe",
+					sources = scan.sources,
+					bucket  = createFlagBucket(),
+				})
+				for _, inc in ipairs(scan.includes or {}) do
+					appendUnique(globalFlags.includes, inc)
+				end
+			end
+		end
+
+		if #targets == 0 then
+			return nil
+		end
 
 		-- Wire sibling library references (.a / .la / .so / .dylib / .lib) in candidateLibFiles -> target.bucket.links
 		local siblingNames = {}
@@ -1659,17 +1749,20 @@
 		local targets = {}
 		local targetMap = {}
 		local aliasMap = {}
+		local userMacros = {} -- lowerName -> { params = {...}, cmds = {...} }
+		local macroCallDepth = 0
 		local globVarOrigins = {} -- varName -> true if populated via file(GLOB/GLOB_RECURSE)
 		local removedItemsByVar = {} -- varName -> { relPath1, ... }
 		local visitedDirs = {}
 		local visitedIncludes = {}
 
-		local function getOrCreateTarget(name, ttype)
+		local function getOrCreateTarget(name, ttype, dirHint)
 			local t = targetMap[name]
 			if not t then
 				t = {
 					name           = name,
 					type           = ttype or "exe",
+					dirAbs         = dirHint or rootDir,
 					sources        = {},
 					excludeSources = {},
 					bucket         = createFlagBucket(),
@@ -1679,8 +1772,37 @@
 				}
 				targetMap[name] = t
 				table.insert(targets, t)
+			elseif dirHint and not t.dirAbs then
+				t.dirAbs = dirHint
 			end
 			return t
+		end
+
+		local function resolveCMakeSourcePath(curDir, rawItem)
+			local rel = normalizeRelPath(rootDir, curDir, rawItem)
+			if not rel or rel == "" then
+				return nil
+			end
+			if rel:find("*", 1, true) then
+				return rel
+			end
+			local absCandidate = path.join(rootDir, rel)
+			if os.isfile(absCandidate) then
+				return rel
+			end
+			-- If a generated source under `build/` does not exist yet on disk, try matching basename in curDir/src
+			-- rather than emitting a broken `build/...` source path that fails `make`/`ninja`.
+			if rel:sub(1, 6) == "build/" then
+				local baseName = path.getname(rel)
+				for _, fallbackDir in ipairs({ curDir, path.join(curDir, "src"), path.join(rootDir, "src") }) do
+					local fbAbs = path.join(fallbackDir, baseName)
+					if os.isfile(fbAbs) then
+						return path.getrelative(rootDir, fbAbs)
+					end
+				end
+				return nil
+			end
+			return rel
 		end
 
 		local function addLinkToBucketForOs(bucket, libName, osSet)
@@ -1991,12 +2113,28 @@
 						local cname = cmd.name
 
 						if cname == "function" or cname == "macro" then
-							fnDepth = fnDepth + 1
-							idxCmd = idxCmd + 1
-						elseif cname == "endfunction" or cname == "endmacro" then
-							if fnDepth > 0 then fnDepth = fnDepth - 1 end
-							idxCmd = idxCmd + 1
-						elseif fnDepth > 0 then
+							local endTag = (cname == "function") and "endfunction" or "endmacro"
+							local depth = 1
+							local closeIdx = idxCmd + 1
+							while closeIdx <= endIdx and depth > 0 do
+								if cmds[closeIdx].name == cname then
+									depth = depth + 1
+								elseif cmds[closeIdx].name == endTag then
+									depth = depth - 1
+									if depth == 0 then break end
+								end
+								closeIdx = closeIdx + 1
+							end
+							if isActiveBranch() and #cmd.args >= 1 then
+								local mName = cmd.args[1]:lower()
+								userMacros[mName] = {
+									isFunction = (cname == "function"),
+									params     = sliceArray(cmd.args, 2, #cmd.args),
+									bodyCmds   = sliceArray(cmds, idxCmd + 1, closeIdx - 1),
+								}
+							end
+							idxCmd = closeIdx + 1
+						elseif cname == "endfunction" or cname == "endmacro" or cname == "return" then
 							idxCmd = idxCmd + 1
 						elseif cname == "if" then
 							if not isActiveBranch() then
@@ -2396,14 +2534,14 @@
 									elseif up == "WIN32" or up == "MACOSX_BUNDLE" then
 										ttype = "gui"
 									elseif up ~= "EXCLUDE_FROM_ALL" then
-										local rel = normalizeRelPath(rootDir, curDir, a)
+										local rel = resolveCMakeSourcePath(curDir, a)
 										appendUnique(srcList, rel)
 									end
 								end
 								if aliasTarget then
 									aliasMap[tname] = aliasTarget
 								elseif not isImportedOrAlias then
-									local t = getOrCreateTarget(tname, ttype)
+									local t = getOrCreateTarget(tname, ttype, curDir)
 									t.type = ttype
 									for _, s in ipairs(srcList) do
 										appendUnique(t.sources, s)
@@ -2457,12 +2595,12 @@
 								if aliasTarget then
 									aliasMap[tname] = aliasTarget
 								elseif not isImportedOrAlias then
-									local t = getOrCreateTarget(tname, ttype)
+									local t = getOrCreateTarget(tname, ttype, curDir)
 									t.type = ttype
 									for idx = startIdx, #args do
 										local a = args[idx]
 										if a:upper() ~= "EXCLUDE_FROM_ALL" then
-											local rel = normalizeRelPath(rootDir, curDir, a)
+											local rel = resolveCMakeSourcePath(curDir, a)
 											appendUnique(t.sources, rel)
 										end
 									end
@@ -2483,7 +2621,7 @@
 										local up = a:upper()
 										if up ~= "PRIVATE" and up ~= "PUBLIC" and up ~= "INTERFACE"
 											and up ~= "FILE_SET" and up ~= "HEADERS" and up ~= "TYPE" and up ~= "BASE_DIRS" and up ~= "FILES" then
-											local rel = normalizeRelPath(rootDir, curDir, a)
+											local rel = resolveCMakeSourcePath(curDir, a)
 											appendUnique(t.sources, rel)
 										end
 									end
@@ -2662,6 +2800,33 @@
 										processDirectory(subAbs, vars)
 									end
 								end
+							elseif onHost and userMacros[cname] and macroCallDepth < 6 then
+								local mdef = userMacros[cname]
+								macroCallDepth = macroCallDepth + 1
+								local savedVars = {}
+								for _, pName in ipairs(mdef.params) do
+									savedVars[pName] = vars[pName]
+								end
+								savedVars.ARGN = vars.ARGN
+								savedVars.ARGV = vars.ARGV
+								savedVars.ARGC = vars.ARGC
+
+								for pIdx, pName in ipairs(mdef.params) do
+									vars[pName] = args[pIdx] or ""
+								end
+								vars.ARGN = sliceArray(args, #mdef.params + 1, #args)
+								vars.ARGV = table.shallowcopy(args)
+								vars.ARGC = tostring(#args)
+
+								executeCommandList(mdef.bodyCmds, curDir)
+
+								for _, pName in ipairs(mdef.params) do
+									vars[pName] = savedVars[pName]
+								end
+								vars.ARGN = savedVars.ARGN
+								vars.ARGV = savedVars.ARGV
+								vars.ARGC = savedVars.ARGC
+								macroCallDepth = macroCallDepth - 1
 							end
 							idxCmd = idxCmd + 1
 						end
@@ -2676,20 +2841,40 @@
 
 		processDirectory(path.getdirectory(path.getabsolute(cmakeFile)), nil)
 
-		-- Filter out any degenerate target with 0 sources unless header_only, and resolve target-specific C/CXX_STANDARD
+		-- Fallback: if a declared CMake target had unexpanded dynamic source variables (`#t.sources == 0`),
+		-- scan its target directory (`t.dirAbs`) on disk so we preserve its name, kind, links, defines & includes!
 		local validTargets = {}
 		for _, t in ipairs(targets) do
-			if t.name and t.name ~= "" and (t.type == "header_only" or #t.sources > 0) then
-				if not t.bucket.lang then
-					if t.cxxStd then
-						local pre = (t.cxxExt == false) and "c++" or "gnu++"
-						t.bucket.lang = STD_FLAG_MAP[pre .. tostring(t.cxxStd)] or STD_FLAG_MAP["c++" .. tostring(t.cxxStd)]
-					elseif t.cStd then
-						local pre = (t.cExt == false) and "c" or "gnu"
-						t.bucket.lang = STD_FLAG_MAP[pre .. tostring(t.cStd)] or STD_FLAG_MAP["c" .. tostring(t.cStd)]
+			if t.name and t.name ~= "" then
+				if t.type ~= "header_only" and #t.sources == 0 and p.init.scanner then
+					local scanDir = t.dirAbs or rootDir
+					if #targets == 1 or scanDir ~= rootDir then
+						local fallbackScan = p.init.scanner.scanDirectory(scanDir)
+						if fallbackScan and fallbackScan.found and #fallbackScan.sources > 0 then
+							for _, sGlob in ipairs(fallbackScan.sources) do
+								local rebased = normalizeRelPath(rootDir, scanDir, sGlob)
+								appendUnique(t.sources, rebased)
+							end
+							for _, incDir in ipairs(fallbackScan.includes or {}) do
+								local rebasedInc = normalizeRelPath(rootDir, scanDir, incDir)
+								appendUnique(t.bucket.includes, rebasedInc)
+							end
+						end
 					end
 				end
-				table.insert(validTargets, t)
+
+				if t.type == "header_only" or #t.sources > 0 then
+					if not t.bucket.lang then
+						if t.cxxStd then
+							local pre = (t.cxxExt == false) and "c++" or "gnu++"
+							t.bucket.lang = STD_FLAG_MAP[pre .. tostring(t.cxxStd)] or STD_FLAG_MAP["c++" .. tostring(t.cxxStd)]
+						elseif t.cStd then
+							local pre = (t.cExt == false) and "c" or "gnu"
+							t.bucket.lang = STD_FLAG_MAP[pre .. tostring(t.cStd)] or STD_FLAG_MAP["c" .. tostring(t.cStd)]
+						end
+					end
+					table.insert(validTargets, t)
+				end
 			end
 		end
 		targets = validTargets
@@ -2992,8 +3177,722 @@
 	end
 
 
+-- =============================================================================
+-- 4. MESON (`meson.build`), VISUAL STUDIO (`.vcxproj`/`.sln`) & `compile_commands.json` FALLBACKS
+-- =============================================================================
+
+	local MESON_DEP_LINKS = {
+		["threads"]  = { linux = "pthread" },
+		["dl"]       = { linux = "dl" },
+		["m"]        = { linux = "m" },
+		["zlib"]     = { all = "z" },
+		["openssl"]  = { all = { "ssl", "crypto" } },
+		["libssl"]   = { all = "ssl" },
+		["libcrypto"]= { all = "crypto" },
+		["libcurl"]  = { all = "curl" },
+		["curl"]     = { all = "curl" },
+		["sqlite3"]  = { all = "sqlite3" },
+		["libpng"]   = { all = "png" },
+		["libjpeg"]  = { all = "jpeg" },
+		["sdl2"]     = { all = "SDL2" },
+		["sdl3"]     = { all = "SDL3" },
+		["glfw3"]    = { all = "glfw" },
+		["vulkan"]   = { windows = "vulkan-1", linux = "vulkan", macos = "vulkan" },
+		["gl"]       = { windows = "opengl32", linux = "GL", macos = "OpenGL.framework" },
+		["opengl"]   = { windows = "opengl32", linux = "GL", macos = "OpenGL.framework" },
+		["fmt"]      = { all = "fmt" },
+		["spdlog"]   = { all = "spdlog" },
+	}
+
+	local function extractQuotedStrings(expr)
+		local out = {}
+		if not expr then return out end
+		local i = 1
+		local n = #expr
+		while i <= n do
+			local ch = expr:sub(i, i)
+			if ch == "#" then
+				while i <= n and expr:sub(i, i) ~= "\n" do i = i + 1 end
+			elseif ch == "'" or ch == '"' then
+				local q = ch
+				if expr:sub(i, i + 2) == q .. q .. q then
+					local closeIdx = expr:find(q .. q .. q, i + 3, true)
+					if closeIdx then
+						table.insert(out, expr:sub(i + 3, closeIdx - 1))
+						i = closeIdx + 3
+					else
+						break
+					end
+				else
+					i = i + 1
+					local buf = {}
+					while i <= n do
+						local c = expr:sub(i, i)
+						if c == "\\" and i < n then
+							table.insert(buf, expr:sub(i + 1, i + 1))
+							i = i + 2
+						elseif c == q then
+							i = i + 1
+							break
+						else
+							table.insert(buf, c)
+							i = i + 1
+						end
+					end
+					table.insert(out, table.concat(buf))
+				end
+			else
+				i = i + 1
+			end
+		end
+		return out
+	end
+
+	local function stripMesonComments(text)
+		local out = {}
+		local i = 1
+		local n = #text
+		local quote = nil
+		while i <= n do
+			local ch = text:sub(i, i)
+			if quote then
+				table.insert(out, ch)
+				if ch == "\\" and i < n then
+					table.insert(out, text:sub(i + 1, i + 1))
+					i = i + 2
+				elseif ch == quote then
+					quote = nil
+					i = i + 1
+				else
+					i = i + 1
+				end
+			else
+				if ch == "'" or ch == '"' then
+					quote = ch
+					table.insert(out, ch)
+					i = i + 1
+				elseif ch == "#" then
+					while i <= n and text:sub(i, i) ~= "\n" do i = i + 1 end
+				else
+					table.insert(out, ch)
+					i = i + 1
+				end
+			end
+		end
+		return table.concat(out)
+	end
+
+	local function splitTopLevelCommas(argStr)
+		local parts = {}
+		local cur = {}
+		local depth = 0
+		local quote = nil
+		local i = 1
+		local n = #argStr
+		while i <= n do
+			local ch = argStr:sub(i, i)
+			if quote then
+				table.insert(cur, ch)
+				if ch == "\\" and i < n then
+					table.insert(cur, argStr:sub(i + 1, i + 1))
+					i = i + 2
+				elseif ch == quote then
+					quote = nil
+					i = i + 1
+				else
+					i = i + 1
+				end
+			else
+				if ch == "'" or ch == '"' then
+					quote = ch
+					table.insert(cur, ch)
+				elseif ch == "(" or ch == "[" or ch == "{" then
+					depth = depth + 1
+					table.insert(cur, ch)
+				elseif ch == ")" or ch == "]" or ch == "}" then
+					if depth > 0 then depth = depth - 1 end
+					table.insert(cur, ch)
+				elseif ch == "," and depth == 0 then
+					table.insert(parts, table.concat(cur):match("^%s*(.-)%s*$"))
+					cur = {}
+				else
+					table.insert(cur, ch)
+				end
+				i = i + 1
+			end
+		end
+		local tail = table.concat(cur):match("^%s*(.-)%s*$")
+		if tail ~= "" then
+			table.insert(parts, tail)
+		end
+		return parts
+	end
+
+	function buildscan.parseMeson(mesonPath, rootDir)
+		rootDir = path.getabsolute(rootDir or path.getdirectory(mesonPath))
+		local wksName = nil
+		local globalFlags = createFlagBucket()
+		local targets = {}
+		local visitedMesonDirs = {}
+		local varLists = {}    -- varName -> { items... }
+		local incDirVars = {}  -- varName -> { relIncDirs... }
+		local depVars = {}     -- varName -> depSpecName
+		local targetVars = {}  -- varName -> targetName
+
+		local function resolveMesonItems(expr, curDir, kind)
+			local results = {}
+			-- Check quoted strings inside expr
+			for _, s in ipairs(extractQuotedStrings(expr)) do
+				if kind == "path" then
+					local rel = normalizeRelPath(rootDir, curDir, s)
+					appendUnique(results, rel)
+				else
+					appendUnique(results, s)
+				end
+			end
+			-- Also expand bare variable identifiers referenced in expr (outside quotes)
+			local unquoted = expr:gsub("'[^']*'", " "):gsub('"[^"]*"', " ")
+			for ident in unquoted:gmatch("[A-Za-z_][A-Za-z0-9_]*") do
+				if kind == "inc" and incDirVars[ident] then
+					for _, v in ipairs(incDirVars[ident]) do appendUnique(results, v) end
+				elseif kind == "target" and targetVars[ident] then
+					appendUnique(results, targetVars[ident])
+				elseif kind == "dep" and depVars[ident] then
+					appendUnique(results, depVars[ident])
+				elseif varLists[ident] then
+					for _, v in ipairs(varLists[ident]) do appendUnique(results, v) end
+				end
+			end
+			return results
+		end
+
+		local function processMesonDir(dirAbs)
+			dirAbs = path.getabsolute(dirAbs)
+			if visitedMesonDirs[dirAbs] then return end
+			visitedMesonDirs[dirAbs] = true
+
+			local mFile = path.join(dirAbs, "meson.build")
+			if not os.isfile(mFile) then return end
+			local raw = io.readfile(mFile)
+			if not raw then return end
+
+			local clean = stripMesonComments(raw)
+			local i = 1
+			local n = #clean
+
+			local function readBalancedParens(openPos)
+				local depth = 1
+				local pos = openPos + 1
+				local quote = nil
+				while pos <= n and depth > 0 do
+					local c = clean:sub(pos, pos)
+					if quote then
+						if c == "\\" and pos < n then pos = pos + 2
+						elseif c == quote then quote = nil; pos = pos + 1
+						else pos = pos + 1 end
+					else
+						if c == "'" or c == '"' then quote = c
+						elseif c == "(" then depth = depth + 1
+						elseif c == ")" then depth = depth - 1; if depth == 0 then return clean:sub(openPos + 1, pos - 1), pos + 1 end
+						end
+						pos = pos + 1
+					end
+				end
+				return clean:sub(openPos + 1), n + 1
+			end
+
+			local function readBalancedBrackets(openPos)
+				local depth = 1
+				local pos = openPos + 1
+				local quote = nil
+				while pos <= n and depth > 0 do
+					local c = clean:sub(pos, pos)
+					if quote then
+						if c == "\\" and pos < n then pos = pos + 2
+						elseif c == quote then quote = nil; pos = pos + 1
+						else pos = pos + 1 end
+					else
+						if c == "'" or c == '"' then quote = c
+						elseif c == "[" then depth = depth + 1
+						elseif c == "]" then depth = depth - 1; if depth == 0 then return clean:sub(openPos + 1, pos - 1), pos + 1 end
+						end
+						pos = pos + 1
+					end
+				end
+				return clean:sub(openPos + 1), n + 1
+			end
+
+			while i <= n do
+				-- Skip whitespace
+				local _, wsEnd = clean:find("^%s+", i)
+				if wsEnd then i = wsEnd + 1 end
+				if i > n then break end
+
+				-- Match `<lhs> (+=|=) <call_or_array>` OR `<call>(...)`
+				local assignVar, assignOp, afterAssign = clean:match("^([A-Za-z_][A-Za-z0-9_]*)%s*(%+?=)%s*()", i)
+				local callStart = afterAssign or i
+				local fnName, openParenPos = clean:match("^([A-Za-z_][A-Za-z0-9_]*)%s*()%(", callStart)
+
+				if assignVar and not fnName and clean:sub(callStart, callStart) == "[" then
+					local arrBody, nextPos = readBalancedBrackets(callStart)
+					local items = resolveMesonItems(arrBody, dirAbs, "path")
+					if assignOp == "+=" and varLists[assignVar] then
+						for _, it in ipairs(items) do appendUnique(varLists[assignVar], it) end
+					else
+						varLists[assignVar] = items
+					end
+					i = nextPos
+				elseif fnName and openParenPos then
+					local argBody, nextPos = readBalancedParens(openParenPos)
+					local lowFn = fnName:lower()
+					local topArgs = splitTopLevelCommas(argBody)
+					local posArgs = {}
+					local kwArgs = {}
+					for _, a in ipairs(topArgs) do
+						local k, v = a:match("^([A-Za-z_][A-Za-z0-9_]*)%s*:%s*(.+)$")
+						if k then
+							kwArgs[k:lower()] = v
+						else
+							table.insert(posArgs, a)
+						end
+					end
+
+					if lowFn == "project" and #posArgs >= 1 then
+						local strs = extractQuotedStrings(posArgs[1])
+						if strs[1] and not wksName then
+							wksName = strs[1]
+						end
+						if kwArgs.default_options then
+							for _, opt in ipairs(extractQuotedStrings(kwArgs.default_options)) do
+								local okKey, okVal = opt:match("^([A-Za-z0-9_]+)%s*=%s*(.+)$")
+								if okKey and okVal then
+									if okKey == "c_std" and STD_FLAG_MAP[okVal:lower()] then
+										globalFlags.cLang = STD_FLAG_MAP[okVal:lower()]
+									elseif okKey == "cpp_std" and STD_FLAG_MAP[okVal:lower()] then
+										globalFlags.cxxLang = STD_FLAG_MAP[okVal:lower()]
+									elseif okKey == "warning_level" then
+										if okVal == "0" then globalFlags.warnings = "off"
+										elseif okVal == "1" then globalFlags.warnings = "default"
+										elseif okVal == "2" then globalFlags.warnings = "high"
+										elseif okVal == "3" or okVal == "everything" then globalFlags.warnings = "extra" end
+									elseif okKey == "werror" and okVal == "true" then
+										globalFlags.warningsAsErrors = true
+									elseif okKey == "b_lto" and okVal == "true" then
+										globalFlags.ltoInRelease = true
+									elseif okKey == "b_sanitize" and okVal ~= "none" then
+										for sItem in okVal:gmatch("[^,]+") do
+											local mapped = p.init.steps.SANITIZERS[sItem:lower()]
+											if mapped then appendUnique(globalFlags.sanitizers, mapped) end
+										end
+									end
+								end
+							end
+						end
+					elseif lowFn == "files" and assignVar then
+						local items = resolveMesonItems(argBody, dirAbs, "path")
+						if assignOp == "+=" and varLists[assignVar] then
+							for _, it in ipairs(items) do appendUnique(varLists[assignVar], it) end
+						else
+							varLists[assignVar] = items
+						end
+					elseif lowFn == "include_directories" and assignVar then
+						local incs = {}
+						for _, s in ipairs(extractQuotedStrings(argBody)) do
+							local rel = normalizeRelPath(rootDir, dirAbs, s)
+							appendUnique(incs, rel)
+						end
+						if #incs == 0 then
+							appendUnique(incs, normalizeRelPath(rootDir, dirAbs, "."))
+						end
+						incDirVars[assignVar] = incs
+					elseif lowFn == "dependency" or lowFn == "find_library" then
+						if assignVar and #posArgs >= 1 then
+							local dNames = extractQuotedStrings(posArgs[1])
+							if dNames[1] then
+								depVars[assignVar] = dNames[1]
+							end
+						end
+					elseif lowFn == "add_project_arguments" or lowFn == "add_global_arguments" then
+						parseFlagsIntoBucket(extractQuotedStrings(argBody), rootDir, dirAbs, globalFlags, "compile")
+					elseif lowFn == "add_project_link_arguments" or lowFn == "add_global_link_arguments" then
+						parseFlagsIntoBucket(extractQuotedStrings(argBody), rootDir, dirAbs, globalFlags, "link")
+					elseif lowFn == "subdir" and #posArgs >= 1 then
+						local sdNames = extractQuotedStrings(posArgs[1])
+						local sd = sdNames[1]
+						if sd and not SKIPPED_MAKE_SUBDIRS[path.getname(sd):lower()] then
+							local subAbs = path.join(dirAbs, sd)
+							if os.isdir(subAbs) then
+								processMesonDir(subAbs)
+							end
+						end
+					elseif (lowFn == "executable" or lowFn == "library" or lowFn == "static_library"
+						or lowFn == "shared_library" or lowFn == "both_libraries") and #posArgs >= 1 then
+						local tNames = extractQuotedStrings(posArgs[1])
+						local tname = tNames[1]
+						if tname and tname ~= "" then
+							local ttype = "exe"
+							if lowFn == "static_library" or lowFn == "library" or lowFn == "both_libraries" then
+								ttype = "static_lib"
+							elseif lowFn == "shared_library" then
+								ttype = "shared_lib"
+							elseif kwArgs.win_subsystem and kwArgs.win_subsystem:lower():find("windows", 1, true) then
+								ttype = "gui"
+							end
+
+							local srcs = {}
+							for pIdx = 2, #posArgs do
+								for _, it in ipairs(resolveMesonItems(posArgs[pIdx], dirAbs, "path")) do
+									local ext = getExtExact(it)
+									if (ext and KNOWN_SOURCE_EXTS[ext]) or it:find("*", 1, true) then
+										appendUnique(srcs, it)
+									end
+								end
+							end
+							if kwArgs.sources then
+								for _, it in ipairs(resolveMesonItems(kwArgs.sources, dirAbs, "path")) do
+									appendUnique(srcs, it)
+								end
+							end
+
+							local tb = createFlagBucket()
+							if kwArgs.include_directories then
+								for _, inc in ipairs(resolveMesonItems(kwArgs.include_directories, dirAbs, "inc")) do
+									appendUnique(tb.includes, inc)
+								end
+							end
+							for _, argKey in ipairs({ "c_args", "cpp_args" }) do
+								if kwArgs[argKey] then
+									parseFlagsIntoBucket(extractQuotedStrings(kwArgs[argKey]), rootDir, dirAbs, tb, "compile")
+								end
+							end
+							if kwArgs.link_args then
+								parseFlagsIntoBucket(extractQuotedStrings(kwArgs.link_args), rootDir, dirAbs, tb, "link")
+							end
+							if kwArgs.link_with then
+								for _, lw in ipairs(resolveMesonItems(kwArgs.link_with, dirAbs, "target")) do
+									appendUnique(tb.links, lw)
+								end
+							end
+							if kwArgs.dependencies then
+								local depNames = resolveMesonItems(kwArgs.dependencies, dirAbs, "dep")
+								for _, inlineDep in ipairs(extractQuotedStrings(kwArgs.dependencies)) do
+									appendUnique(depNames, inlineDep)
+								end
+								for _, dn in ipairs(depNames) do
+									local spec = MESON_DEP_LINKS[dn:lower()]
+									if spec then
+										if type(spec.all) == "table" then
+											for _, l in ipairs(spec.all) do appendUnique(tb.links, l) end
+										elseif spec.all then
+											appendUnique(tb.links, spec.all)
+										end
+										if spec.linux   then appendUnique(tb.linuxLinks, spec.linux) end
+										if spec.windows then appendUnique(tb.windowsLinks, spec.windows) end
+										if spec.macos   then appendUnique(tb.macosLinks, spec.macos) end
+									else
+										appendUnique(tb.links, dn:gsub("^lib", ""))
+									end
+								end
+							end
+
+							if assignVar then
+								targetVars[assignVar] = tname
+							end
+							if #srcs > 0 then
+								table.insert(targets, {
+									name      = tname,
+									type      = ttype,
+									sources   = srcs,
+									bucket    = tb,
+									publicInc = (ttype ~= "exe" and ttype ~= "gui") and table.shallowcopy(tb.includes) or {},
+								})
+							end
+						end
+					end
+					i = nextPos
+				else
+					local _, nextLine = clean:find("[^\n]*\n?", i)
+					i = (nextLine and nextLine >= i) and (nextLine + 1) or (i + 1)
+				end
+			end
+		end
+
+		processMesonDir(path.getdirectory(path.getabsolute(mesonPath)))
+		if #targets == 0 then
+			return nil
+		end
+		wksName = (wksName or targets[1].name or path.getname(rootDir)):gsub("%s+", "_")
+		return buildscan._assembleImportedState("Meson (meson.build)", rootDir, wksName, globalFlags, targets)
+	end
+
+
+	local IGNORED_VCXPROJ_DEFINES = {
+		["WIN32"] = true, ["_WIN32"] = true, ["WIN64"] = true, ["_WIN64"] = true,
+		["_DEBUG"] = true, ["DEBUG"] = true, ["NDEBUG"] = true,
+		["_CONSOLE"] = true, ["_WINDOWS"] = true, ["_LIB"] = true, ["_USRDLL"] = true,
+		["UNICODE"] = true, ["_UNICODE"] = true,
+	}
+
+	local DEFAULT_WIN32_IMPORT_LIBS = {
+		["kernel32"] = true, ["user32"] = true, ["gdi32"] = true, ["winspool"] = true,
+		["comdlg32"] = true, ["advapi32"] = true, ["shell32"] = true, ["ole32"] = true,
+		["oleaut32"] = true, ["uuid"] = true, ["odbc32"] = true, ["odbccp32"] = true,
+	}
+
+	function buildscan.parseVisualStudio(rootDir)
+		rootDir = path.getabsolute(rootDir or os.getcwd())
+		local slnFiles = os.matchfiles(path.join(rootDir, "*.sln"))
+		local vcxFiles = {}
+		local wksName = nil
+
+		if slnFiles and #slnFiles > 0 then
+			table.sort(slnFiles)
+			wksName = path.getbasename(slnFiles[1])
+			local slnDir = path.getdirectory(slnFiles[1])
+			local slnText = io.readfile(slnFiles[1]) or ""
+			-- Skip Premake-generated solutions
+			if slnText:sub(1, 512):find("Generated by Premake", 1, true) then
+				slnFiles = {}
+			else
+				for relProj in slnText:gmatch('Project%b()%s*=%s*"[^"]*"%s*,%s*"([^"]+%.vcxproj)"') do
+					local normProj = relProj:gsub("\\", "/")
+					local absProj = path.getabsolute(path.join(slnDir, normProj))
+					if os.isfile(absProj) then
+						appendUnique(vcxFiles, absProj)
+					end
+				end
+			end
+		end
+
+		if #vcxFiles == 0 then
+			for _, f in ipairs(os.matchfiles(path.join(rootDir, "*.vcxproj")) or {}) do
+				appendUnique(vcxFiles, f)
+			end
+			for _, f in ipairs(os.matchfiles(path.join(rootDir, "*/*.vcxproj")) or {}) do
+				local parentName = path.getname(path.getdirectory(f)):lower()
+				if parentName ~= "build" and not SKIPPED_MAKE_SUBDIRS[parentName] then
+					appendUnique(vcxFiles, f)
+				end
+			end
+			table.sort(vcxFiles)
+		end
+
+		if #vcxFiles == 0 then
+			return nil
+		end
+
+		local targets = {}
+		local projFileToName = {}
+		local pendingRefs = {} -- targetName -> { absRefVcxproj... }
+
+		for _, vcxAbs in ipairs(vcxFiles) do
+			local xml = io.readfile(vcxAbs) or ""
+			if not xml:sub(1, 512):find("Generated by Premake", 1, true) then
+				local vcxDir = path.getdirectory(vcxAbs)
+				local tname = xml:match("<ProjectName>([^<]+)</ProjectName>") or path.getbasename(vcxAbs)
+				tname = tname:match("^%s*(.-)%s*$")
+				projFileToName[path.getabsolute(vcxAbs)] = tname
+
+				local cfgType = xml:match("<ConfigurationType>([^<]+)</ConfigurationType>") or "Application"
+				local subSys  = xml:match("<SubSystem>([^<]+)</SubSystem>") or ""
+				local ttype = "exe"
+				if cfgType == "StaticLibrary" then
+					ttype = "static_lib"
+				elseif cfgType == "DynamicLibrary" then
+					ttype = "shared_lib"
+				elseif subSys:lower() == "windows" then
+					ttype = "gui"
+				end
+
+				local tb = createFlagBucket()
+				local cppStd = xml:match("<LanguageStandard>([^<]+)</LanguageStandard>")
+				local cStd   = xml:match("<LanguageStandard_C>([^<]+)</LanguageStandard_C>")
+				if cppStd then
+					local ver = cppStd:lower():match("^stdcpp(.+)$")
+					if ver and STD_FLAG_MAP["c++" .. ver] then tb.lang = STD_FLAG_MAP["c++" .. ver] end
+				elseif cStd then
+					local ver = cStd:lower():match("^stdc(%d+)$")
+					if ver and STD_FLAG_MAP["c" .. ver] then tb.lang = STD_FLAG_MAP["c" .. ver] end
+				end
+
+				local srcs = {}
+				for itemTag in xml:gmatch("<ClCompile%s+Include=\"([^\"]+)\"") do
+					local cleanRel = itemTag:gsub("\\", "/")
+					local rel = normalizeRelPath(rootDir, vcxDir, cleanRel)
+					if rel and os.isfile(path.join(rootDir, rel)) then
+						appendUnique(srcs, rel)
+					end
+				end
+				for itemTag in xml:gmatch("<ClInclude%s+Include=\"([^\"]+)\"") do
+					local cleanRel = itemTag:gsub("\\", "/")
+					local rel = normalizeRelPath(rootDir, vcxDir, cleanRel)
+					if rel and os.isfile(path.join(rootDir, rel)) then
+						appendUnique(srcs, rel)
+					end
+				end
+
+				local function cleanMsbuildPath(pStr)
+					pStr = pStr:gsub("%$%(ProjectDir%)", vcxDir .. "/")
+						:gsub("%$%(SolutionDir%)", rootDir .. "/")
+						:gsub("\\", "/")
+					if pStr:find("%%%(", 1) or pStr:find("%$%(", 1) then
+						return nil
+					end
+					return normalizeRelPath(rootDir, vcxDir, pStr)
+				end
+
+				for incBlock in xml:gmatch("<AdditionalIncludeDirectories>([^<]+)</AdditionalIncludeDirectories>") do
+					for part in incBlock:gmatch("[^;]+") do
+						local relInc = cleanMsbuildPath(part:match("^%s*(.-)%s*$"))
+						appendUnique(tb.includes, relInc)
+					end
+				end
+
+				for defBlock in xml:gmatch("<PreprocessorDefinitions>([^<]+)</PreprocessorDefinitions>") do
+					for part in defBlock:gmatch("[^;]+") do
+						local d = part:match("^%s*(.-)%s*$")
+						if d ~= "" and not d:find("%%%(", 1) and not d:find("%$%(", 1) and not IGNORED_VCXPROJ_DEFINES[d] then
+							appendUnique(tb.defines, d)
+						end
+					end
+				end
+
+				for depBlock in xml:gmatch("<AdditionalDependencies>([^<]+)</AdditionalDependencies>") do
+					for part in depBlock:gmatch("[^;]+") do
+						local lib = part:match("^%s*(.-)%s*$")
+						if lib ~= "" and not lib:find("%%%(", 1) and not lib:find("%$%(", 1) then
+							local stem = path.getname(lib):gsub("%.[lL][iI][bB]$", "")
+							if stem ~= "" and not DEFAULT_WIN32_IMPORT_LIBS[stem:lower()] then
+								appendUnique(tb.windowsLinks, stem)
+							end
+						end
+					end
+				end
+
+				for refProj in xml:gmatch("<ProjectReference%s+Include=\"([^\"]+)\"") do
+					local absRef = path.getabsolute(path.join(vcxDir, refProj:gsub("\\", "/")))
+					pendingRefs[tname] = pendingRefs[tname] or {}
+					appendUnique(pendingRefs[tname], absRef)
+				end
+
+				if #srcs > 0 then
+					table.insert(targets, {
+						name    = tname,
+						type    = ttype,
+						sources = srcs,
+						bucket  = tb,
+					})
+				end
+			end
+		end
+
+		if #targets == 0 then
+			return nil
+		end
+
+		for _, t in ipairs(targets) do
+			for _, refAbs in ipairs(pendingRefs[t.name] or {}) do
+				local sibName = projFileToName[refAbs]
+				if sibName and sibName ~= t.name then
+					appendUnique(t.bucket.links, sibName)
+				end
+			end
+		end
+
+		wksName = wksName or targets[1].name or path.getname(rootDir)
+		return buildscan._assembleImportedState("Visual Studio (.vcxproj)", rootDir, wksName, createFlagBucket(), targets)
+	end
+
+
+	function buildscan.parseCompileCommands(ccPath, rootDir)
+		rootDir = path.getabsolute(rootDir or path.getdirectory(ccPath))
+		local content = io.readfile(ccPath)
+		if not content or content == "" then
+			return nil
+		end
+
+		local sources = {}
+		local globalFlags = createFlagBucket()
+
+		-- Extract each `{ ... }` object inside compile_commands.json
+		for entryObj in content:gmatch("%b{}") do
+			local dirStr = entryObj:match('"directory"%s*:%s*"([^"]*)"')
+			local fileStr = entryObj:match('"file"%s*:%s*"([^"]*)"')
+			if fileStr and fileStr ~= "" then
+				dirStr = (dirStr and dirStr ~= "") and dirStr:gsub('\\"', '"'):gsub("\\\\", "\\") or rootDir
+				fileStr = fileStr:gsub('\\"', '"'):gsub("\\\\", "\\")
+				local absFile = path.isabsolute(fileStr) and path.normalize(fileStr) or path.getabsolute(path.join(dirStr, fileStr))
+				local relFile = path.getrelative(rootDir, absFile)
+
+				if relFile and not relFile:sub(1, 2):find("%.%.", 1, true)
+					and not relFile:find("CMakeFiles/", 1, true)
+					and os.isfile(absFile) then
+					appendUnique(sources, relFile)
+
+					local cmdStr = entryObj:match('"command"%s*:%s*"(.-)"%s*[,}]')
+					local tokens = nil
+					if cmdStr then
+						cmdStr = cmdStr:gsub('\\"', '"'):gsub("\\\\", "\\")
+						tokens = buildscan.tokenizeShellWords(cmdStr)
+						if #tokens > 1 then
+							tokens = sliceArray(tokens, 2, #tokens) -- drop compiler executable argv[0]
+						end
+					else
+						local argsBlock = entryObj:match('"arguments"%s*:%s*(%b[])')
+						if argsBlock then
+							local rawArgs = extractQuotedStrings(argsBlock)
+							if #rawArgs > 1 then
+								tokens = sliceArray(rawArgs, 2, #rawArgs)
+							end
+						end
+					end
+
+					if tokens then
+						parseFlagsIntoBucket(tokens, rootDir, dirStr, globalFlags, "compile")
+					end
+				end
+			end
+		end
+
+		if #sources == 0 then
+			return nil
+		end
+
+		-- Determine whether any compiled source defines main / WinMain
+		local ttype = "static_lib"
+		if p.init.scanner and p.init.scanner.classifyFileEntryPoint then
+			for _, relSrc in ipairs(sources) do
+				local ek = p.init.scanner.classifyFileEntryPoint(path.join(rootDir, relSrc))
+				if ek == "exe" then
+					ttype = "exe"
+					break
+				elseif ek == "gui" then
+					ttype = "gui"
+				end
+			end
+		else
+			ttype = "exe"
+		end
+
+		local wksName = path.getname(rootDir):gsub("[^A-Za-z0-9_%-]", "_")
+		if wksName == "" then wksName = "app" end
+
+		local targets = {
+			{
+				name    = wksName,
+				type    = ttype,
+				sources = sources,
+				bucket  = createFlagBucket(),
+			}
+		}
+
+		return buildscan._assembleImportedState("compile_commands.json", rootDir, wksName, globalFlags, targets)
+	end
+
+
 ---
--- Detect and parse an existing build configuration in `rootDir` (if present).
+-- Detect and parse an existing build configuration in `rootDir` (if present),
+-- cascading through rich fallbacks so existing project metadata is never missed.
 ---
 	function buildscan.detect(rootDir)
 		rootDir = path.getabsolute(rootDir or os.getcwd())
@@ -3031,6 +3930,63 @@
 		if os.isfile(amPath) then
 			local res = buildscan.parseMakefile(amPath, rootDir)
 			if res then return res end
+		end
+
+		-- 5) Unconfigured Autoconf Makefile.in
+		local mkInPath = path.join(rootDir, "Makefile.in")
+		if os.isfile(mkInPath) then
+			local res = buildscan.parseMakefile(mkInPath, rootDir)
+			if res then return res end
+		end
+
+		-- 6) Meson (meson.build)
+		local mesonPath = path.join(rootDir, "meson.build")
+		if os.isfile(mesonPath) then
+			local res = buildscan.parseMeson(mesonPath, rootDir)
+			if res then return res end
+		end
+
+		-- 7) Visual Studio (.sln / .vcxproj)
+		local vsRes = buildscan.parseVisualStudio(rootDir)
+		if vsRes then return vsRes end
+
+		-- 8) Compilation database (compile_commands.json in root or standard build dirs)
+		for _, ccRel in ipairs({
+			"compile_commands.json",
+			"build/compile_commands.json",
+			"out/compile_commands.json",
+			"cmake-build-debug/compile_commands.json",
+			"cmake-build-release/compile_commands.json",
+		}) do
+			local ccAbs = path.join(rootDir, ccRel)
+			if os.isfile(ccAbs) then
+				local res = buildscan.parseCompileCommands(ccAbs, rootDir)
+				if res then return res end
+			end
+		end
+
+		-- 9) Immediate primary subdirectory build files (e.g. `src/CMakeLists.txt` or `src/Makefile`)
+		for _, subDir in ipairs({ "src", "source", "app", "code" }) do
+			local subAbs = path.join(rootDir, subDir)
+			if os.isdir(subAbs) then
+				local subCmake = path.join(subAbs, "CMakeLists.txt")
+				if os.isfile(subCmake) then
+					local res = buildscan.parseCMake(subCmake, rootDir)
+					if res then return res end
+				end
+				local subMeson = path.join(subAbs, "meson.build")
+				if os.isfile(subMeson) then
+					local res = buildscan.parseMeson(subMeson, rootDir)
+					if res then return res end
+				end
+				for _, mkName in ipairs({ "GNUmakefile", "Makefile", "makefile", "Makefile.am" }) do
+					local subMk = path.join(subAbs, mkName)
+					if os.isfile(subMk) then
+						local res = buildscan.parseMakefile(subMk, rootDir)
+						if res then return res end
+					end
+				end
+			end
 		end
 
 		return nil

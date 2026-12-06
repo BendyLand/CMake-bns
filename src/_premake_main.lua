@@ -182,13 +182,30 @@
 ---
 
 	function m.prepareAction()
-		-- Infer `edit` or `init` action when front-end flags are passed without an explicit action
+		-- Normalize friendly backend aliases (e.g. `cmake-bns make`, `cmake-bns xcode`, `cmake-bns vs`, `cmake-bns clangd`)
+		if _ACTION and p.init and p.init.resolveBackendName and not p.action.get(_ACTION) then
+			local mapped = p.init.resolveBackendName(_ACTION)
+			if mapped and p.action.get(mapped) then
+				_ACTION = mapped
+			end
+		end
+
+		-- Infer action when invoked with front-end flags or zero arguments
 		if not _ACTION and not _OPTIONS["help"] and not _OPTIONS["version"] and not _OPTIONS["interactive"] then
 			if _OPTIONS["edit"] or _OPTIONS["open-editor"] then
 				_ACTION = "edit"
 			elseif _OPTIONS["init"] or _OPTIONS["blank"] or _OPTIONS["import"] or _OPTIONS["auto"] or _OPTIONS["from"] then
 				_ACTION = "init"
+			elseif p.init then
+				if (_MAIN_SCRIPT and os.isfile(_MAIN_SCRIPT)) or p.init.isInteractiveTerminal() then
+					_ACTION = p.init.detectDefaultBackend()
+					printf("Using default backend '%s'...", _ACTION)
+				end
 			end
+		end
+
+		if p.init and p.init.autoConfigureHostToolset then
+			p.init.autoConfigureHostToolset(_ACTION)
 		end
 
 		p.action.set(_ACTION)
@@ -207,7 +224,7 @@
 ---
 
 	function m.runUserScript()
-		if _ACTION == "init" or _ACTION == "edit" then
+		if _ACTION == "init" or _ACTION == "edit" or _ACTION == "build" or _ACTION == "run" then
 			return
 		end
 
@@ -286,38 +303,11 @@
 			end
 
 			if _OPTIONS["init"] or (p.init and p.init.isInteractiveTerminal()) then
-				local shouldRun = _OPTIONS["init"]
-				local detected = nil
-				if not shouldRun then
-					detected = p.init.buildscan and p.init.buildscan.detect(_MAIN_SCRIPT_DIR) or nil
-					local promptMsg
-					if detected then
-						promptMsg = string.format(
-							"No configuration (%s) found, but detected %s. Launch setup wizard to import? [Y/n]: ",
-							path.getname(_MAIN_SCRIPT),
-							detected.sourceLabel
-						)
-					else
-						promptMsg = string.format(
-							"No configuration (%s) found. Launch interactive configuration wizard? [Y/n]: ",
-							path.getname(_MAIN_SCRIPT)
-						)
-					end
-					io.write(promptMsg)
-					io.flush()
-					local ans = io.read("*l")
-					if ans then
-						ans = ans:match("^%s*(.-)%s*$"):lower()
-						shouldRun = (ans == "" or ans == "y" or ans == "yes")
-					end
-				end
-
-				if shouldRun then
+				if _OPTIONS["init"] then
 					local ok, createdPath = p.init.runWizard({
 						outputPath        = _MAIN_SCRIPT,
 						skipBackendPrompt = true,
 						force             = true,
-						detectedBuild     = detected,
 					})
 					if not ok then
 						os.exit(1)
@@ -332,8 +322,93 @@
 							dofile(createdPath)
 						end
 					end
+					return
+				end
+
+				local detected = p.init.buildscan and p.init.buildscan.detect(_MAIN_SCRIPT_DIR) or nil
+				local scan = (not detected and p.init.scanner) and p.init.scanner.scanDirectory(_MAIN_SCRIPT_DIR) or nil
+				local hasAutoSource = (detected ~= nil) or (scan and scan.found)
+
+				local createdPath = nil
+				if hasAutoSource then
+					local sourceSummary = detected
+						and string.format("%s (%d target(s))", detected.sourceLabel, (detected.summaryStats and detected.summaryStats.targets) or 1)
+						or string.format("%d C/C++ source file(s) & %d header(s)", scan.sourceCount or 0, scan.headerCount or 0)
+
+					printf("No configuration (%s) found — detected %s.", path.getname(_MAIN_SCRIPT), sourceSummary)
+					print("  [1] Auto-configure & generate build files now (default)")
+					print("  [2] Customize interactively in terminal menu (cmake-bns edit)")
+					print("  [3] Open staged TOML wizard in $EDITOR (cmake-bns init)")
+					print("  [n] Cancel")
+					io.write("Choice [1]: ")
+					io.flush()
+
+					local ans = io.read("*l")
+					ans = ans and ans:match("^%s*(.-)%s*$"):lower() or "n"
+
+					if ans == "" or ans == "1" or ans == "y" or ans == "yes" or ans == "auto" then
+						local okAuto
+						okAuto, createdPath = p.init.importExistingBuild({
+							workDir     = _MAIN_SCRIPT_DIR,
+							outputPath  = _MAIN_SCRIPT,
+							emitToml    = true,
+							skipBackend = true,
+							force       = true,
+						})
+						if not okAuto then os.exit(1) end
+					elseif ans == "2" or ans == "e" or ans == "edit" then
+						local okEdit
+						okEdit, createdPath = p.init.edit.runEdit({
+							workDir           = _MAIN_SCRIPT_DIR,
+							configPath        = _MAIN_SCRIPT,
+							autoCreate        = true,
+							skipBackendPrompt = true,
+						})
+						if not okEdit then os.exit(1) end
+					elseif ans == "3" or ans == "w" or ans == "wizard" or ans == "init" then
+						local okWiz
+						okWiz, createdPath = p.init.runWizard({
+							workDir           = _MAIN_SCRIPT_DIR,
+							outputPath        = _MAIN_SCRIPT,
+							skipBackendPrompt = true,
+							force             = true,
+							detectedBuild     = detected,
+						})
+						if not okWiz then os.exit(1) end
+					else
+						os.exit(1)
+					end
 				else
-					os.exit(1)
+					io.write(string.format(
+						"No configuration (%s) or C/C++ files found. Set up interactively now? [Y/n]: ",
+						path.getname(_MAIN_SCRIPT)
+					))
+					io.flush()
+					local ans = io.read("*l")
+					ans = ans and ans:match("^%s*(.-)%s*$"):lower() or "n"
+					if ans == "" or ans == "y" or ans == "yes" then
+						local okEdit
+						okEdit, createdPath = p.init.edit.runEdit({
+							workDir           = _MAIN_SCRIPT_DIR,
+							configPath        = _MAIN_SCRIPT,
+							autoCreate        = true,
+							skipBackendPrompt = true,
+						})
+						if not okEdit then os.exit(1) end
+					else
+						os.exit(1)
+					end
+				end
+
+				if createdPath and os.isfile(createdPath) then
+					_MAIN_SCRIPT = createdPath
+					if path.hasextension(createdPath, ".toml") then
+						if not p.init.applyTomlToBackend(createdPath) then
+							os.exit(1)
+						end
+					else
+						dofile(createdPath)
+					end
 				end
 			end
 		end

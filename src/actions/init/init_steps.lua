@@ -12,51 +12,97 @@
 
 
 	steps.TARGET_TYPES = {
-		["exe"]         = "ConsoleApp",
-		["console"]     = "ConsoleApp",
-		["gui"]         = "WindowedApp",
-		["windowed"]    = "WindowedApp",
-		["static_lib"]  = "StaticLib",
-		["static"]      = "StaticLib",
-		["shared_lib"]  = "SharedLib",
-		["shared"]      = "SharedLib",
-		["dll"]         = "SharedLib",
-		["header_only"] = "None",
-		["interface"]   = "None",
-		["custom"]      = "Utility",
-		["utility"]     = "Utility",
+		["exe"]            = "ConsoleApp",
+		["executable"]     = "ConsoleApp",
+		["binary"]         = "ConsoleApp",
+		["bin"]            = "ConsoleApp",
+		["app"]            = "ConsoleApp",
+		["program"]        = "ConsoleApp",
+		["cli"]            = "ConsoleApp",
+		["console"]        = "ConsoleApp",
+		["gui"]            = "WindowedApp",
+		["windowed"]       = "WindowedApp",
+		["win32"]          = "WindowedApp",
+		["desktop"]        = "WindowedApp",
+		["bundle"]         = "WindowedApp",
+		["static_lib"]     = "StaticLib",
+		["static-lib"]     = "StaticLib",
+		["static"]         = "StaticLib",
+		["lib"]            = "StaticLib",
+		["library"]        = "StaticLib",
+		["archive"]        = "StaticLib",
+		["shared_lib"]     = "SharedLib",
+		["shared-lib"]     = "SharedLib",
+		["shared"]         = "SharedLib",
+		["shared_library"] = "SharedLib",
+		["dynamic"]        = "SharedLib",
+		["dynamic_lib"]    = "SharedLib",
+		["dll"]            = "SharedLib",
+		["so"]             = "SharedLib",
+		["dylib"]          = "SharedLib",
+		["header_only"]    = "None",
+		["header-only"]    = "None",
+		["headers"]        = "None",
+		["header"]         = "None",
+		["interface"]      = "None",
+		["none"]           = "None",
+		["custom"]         = "Utility",
+		["utility"]        = "Utility",
+		["phony"]          = "Utility",
 	}
 
 	steps.LANGUAGES = {
-		["c"]       = { language = "C",   cdialect = nil },
-		["c89"]     = { language = "C",   cdialect = "C89" },
-		["c90"]     = { language = "C",   cdialect = "C90" },
-		["c99"]     = { language = "C",   cdialect = "C99" },
-		["c11"]     = { language = "C",   cdialect = "C11" },
-		["c17"]     = { language = "C",   cdialect = "C17" },
-		["c23"]     = { language = "C",   cdialect = "C23" },
-		["gnu89"]   = { language = "C",   cdialect = "gnu89" },
-		["gnu99"]   = { language = "C",   cdialect = "gnu99" },
-		["gnu11"]   = { language = "C",   cdialect = "gnu11" },
-		["gnu17"]   = { language = "C",   cdialect = "gnu17" },
-		["gnu23"]   = { language = "C",   cdialect = "gnu23" },
-		["c++"]     = { language = "C++", cppdialect = nil },
-		["cpp"]     = { language = "C++", cppdialect = nil },
-		["c++98"]   = { language = "C++", cppdialect = "C++98" },
-		["c++11"]   = { language = "C++", cppdialect = "C++11" },
-		["c++14"]   = { language = "C++", cppdialect = "C++14" },
-		["c++17"]   = { language = "C++", cppdialect = "C++17" },
-		["c++20"]   = { language = "C++", cppdialect = "C++20" },
-		["c++23"]   = { language = "C++", cppdialect = "C++23" },
-		["c++26"]   = { language = "C++", cppdialect = "C++26" },
-		["c++latest"] = { language = "C++", cppdialect = "C++latest" },
-		["gnu++11"] = { language = "C++", cppdialect = "gnu++11" },
-		["gnu++14"] = { language = "C++", cppdialect = "gnu++14" },
-		["gnu++17"] = { language = "C++", cppdialect = "gnu++17" },
-		["gnu++20"] = { language = "C++", cppdialect = "gnu++20" },
-		["gnu++23"] = { language = "C++", cppdialect = "gnu++23" },
-		["c#"]      = { language = "C#" },
-		["csharp"]  = { language = "C#" },
+		["c"]          = { language = "C",   cdialect = nil },
+		["ansi"]       = { language = "C",   cdialect = "C89" },
+		["c89"]        = { language = "C",   cdialect = "C89" },
+		["c90"]        = { language = "C",   cdialect = "C90" },
+		["c99"]        = { language = "C",   cdialect = "C99" },
+		["99"]         = { language = "C",   cdialect = "C99" },
+		["c11"]        = { language = "C",   cdialect = "C11" },
+		["c17"]        = { language = "C",   cdialect = "C17" },
+		["c18"]        = { language = "C",   cdialect = "C17" },
+		["c23"]        = { language = "C",   cdialect = "C23" },
+		["gnu89"]      = { language = "C",   cdialect = "gnu89" },
+		["gnu90"]      = { language = "C",   cdialect = "gnu90" },
+		["gnu99"]      = { language = "C",   cdialect = "gnu99" },
+		["gnu11"]      = { language = "C",   cdialect = "gnu11" },
+		["gnu17"]      = { language = "C",   cdialect = "gnu17" },
+		["gnu23"]      = { language = "C",   cdialect = "gnu23" },
+		["c++"]        = { language = "C++", cppdialect = nil },
+		["cpp"]        = { language = "C++", cppdialect = nil },
+		["cxx"]        = { language = "C++", cppdialect = nil },
+		["c++98"]      = { language = "C++", cppdialect = "C++98" },
+		["c++03"]      = { language = "C++", cppdialect = "C++98" },
+		["cpp98"]      = { language = "C++", cppdialect = "C++98" },
+		["c++11"]      = { language = "C++", cppdialect = "C++11" },
+		["cpp11"]      = { language = "C++", cppdialect = "C++11" },
+		["11"]         = { language = "C++", cppdialect = "C++11" },
+		["c++14"]      = { language = "C++", cppdialect = "C++14" },
+		["cpp14"]      = { language = "C++", cppdialect = "C++14" },
+		["14"]         = { language = "C++", cppdialect = "C++14" },
+		["c++17"]      = { language = "C++", cppdialect = "C++17" },
+		["cpp17"]      = { language = "C++", cppdialect = "C++17" },
+		["17"]         = { language = "C++", cppdialect = "C++17" },
+		["c++20"]      = { language = "C++", cppdialect = "C++20" },
+		["cpp20"]      = { language = "C++", cppdialect = "C++20" },
+		["20"]         = { language = "C++", cppdialect = "C++20" },
+		["c++23"]      = { language = "C++", cppdialect = "C++23" },
+		["cpp23"]      = { language = "C++", cppdialect = "C++23" },
+		["23"]         = { language = "C++", cppdialect = "C++23" },
+		["c++26"]      = { language = "C++", cppdialect = "C++26" },
+		["cpp26"]      = { language = "C++", cppdialect = "C++26" },
+		["26"]         = { language = "C++", cppdialect = "C++26" },
+		["c++latest"]  = { language = "C++", cppdialect = "C++latest" },
+		["cpplatest"]  = { language = "C++", cppdialect = "C++latest" },
+		["latest"]     = { language = "C++", cppdialect = "C++latest" },
+		["gnu++98"]    = { language = "C++", cppdialect = "gnu++98" },
+		["gnu++11"]    = { language = "C++", cppdialect = "gnu++11" },
+		["gnu++14"]    = { language = "C++", cppdialect = "gnu++14" },
+		["gnu++17"]    = { language = "C++", cppdialect = "gnu++17" },
+		["gnu++20"]    = { language = "C++", cppdialect = "gnu++20" },
+		["gnu++23"]    = { language = "C++", cppdialect = "gnu++23" },
+		["c#"]         = { language = "C#" },
+		["csharp"]     = { language = "C#" },
 	}
 
 	steps.MODES = {
@@ -106,10 +152,20 @@
 
 	steps.WARNINGS = {
 		["off"]        = "Off",
+		["none"]       = "Off",
+		["false"]      = "Off",
 		["default"]    = "Default",
+		["normal"]     = "Default",
+		["on"]         = "Default",
 		["high"]       = "High",
+		["wall"]       = "High",
 		["extra"]      = "Extra",
+		["wextra"]     = "Extra",
+		["strict"]     = "Extra",
+		["pedantic"]   = "Extra",
 		["everything"] = "Everything",
+		["all"]        = "Everything",
+		["max"]        = "Everything",
 	}
 
 	steps.SANITIZERS = {
@@ -139,6 +195,9 @@
 	local function checkStringList(val, fieldPath, errors)
 		if val == nil then
 			return {}
+		end
+		if type(val) == "string" then
+			return (val ~= "") and { val } or {}
 		end
 		if type(val) ~= "table" then
 			table.insert(errors, string.format("%s must be a list of strings (e.g. [\"a\", \"b\"])", fieldPath))
@@ -214,6 +273,26 @@
 				imported.sourceLabel or "existing build file",
 				#targetEntries
 			)
+		elseif scan.found and scan.inferredState and scan.inferredState.step1 and #scan.inferredState.step1.targets > 1 then
+			local iwks = scan.inferredState.step1.workspace
+			wksName  = iwks.name or scan.workspaceName or ""
+			buildDir = iwks.buildDir or "build"
+			modes    = scan.modes or { "debug", "release" }
+			archs    = scan.archs or { "x86_64" }
+			targetEntries = {}
+			for _, it in ipairs(scan.inferredState.step1.targets) do
+				table.insert(targetEntries, {
+					name     = it.name or "",
+					type     = it.rawType or "exe",
+					lang     = it.langKey or "c17",
+					sources  = it.sources or {},
+					includes = it.includes or {},
+				})
+			end
+			scanBanner = string.format(
+				"# Directory scan: detected %d source(s) & %d header(s) -> split into %d targets automatically.",
+				scan.sourceCount or 0, scan.headerCount or 0, #targetEntries
+			)
 		else
 			wksName  = scan.found and scan.workspaceName or ""
 			buildDir = scan.found and scan.buildDir or ""
@@ -282,21 +361,97 @@
 	end
 
 
+	local function inferLangFromSources(sources)
+		for _, s in ipairs(sources or {}) do
+			if s:match("%.[cC][pP%+xX][pP%+xX]?$") or s:match("%.C$") or s:match("%.[hH][pP%+xX][pP%+xX]?$")
+				or s:match("%.ixx$") or s:match("%.cppm$") or s:match("%.mm$") then
+				return "c++20"
+			end
+		end
+		for _, s in ipairs(sources or {}) do
+			if s:match("%.c$") then
+				return "c17"
+			end
+		end
+		return "c++20"
+	end
+
+
+	local function inferTypeFromSources(sources)
+		local hasCompilable = false
+		if p.init.scanner and p.init.scanner.classifyFileEntryPoint then
+			local cwd = os.getcwd()
+			for _, s in ipairs(sources or {}) do
+				if not s:find("*", 1, true) then
+					local abs = path.isabsolute(s) and s or path.join(cwd, s)
+					if os.isfile(abs) then
+						hasCompilable = true
+						local ek = p.init.scanner.classifyFileEntryPoint(abs)
+						if ek == "exe" or ek == "gui" then
+							return ek
+						end
+					end
+				else
+					hasCompilable = true
+				end
+			end
+		end
+		if not hasCompilable then
+			for _, s in ipairs(sources or {}) do
+				if s:match("%.[cC]$") or s:match("%.[cC][pP%+xX][pP%+xX]?$") or not s:find("%.", 1, true) then
+					hasCompilable = true
+					break
+				end
+			end
+		end
+		return hasCompilable and "exe" or "header_only"
+	end
+
+
 	function steps.validateStep1(data)
 		local errors = {}
 		checkAllowedKeys(data, { workspace = true, targets = true }, "step1", errors)
 
+		-- Check whether the user provided at least one target with actual sources; if so,
+		-- auto-infer any omitted workspace/name/type/lang fields so minimal 2-line TOMLs just work!
+		local hasPopulatedSources = false
+		for _, rt in ipairs(type(data.targets) == "table" and data.targets or {}) do
+			if type(rt) == "table" then
+				if (type(rt.sources) == "string" and rt.sources ~= "")
+					or (type(rt.sources) == "table" and #rt.sources > 0) then
+					hasPopulatedSources = true
+					break
+				end
+			end
+		end
+
+		local defaultFallbackName = path.getname(os.getcwd()):gsub("[^A-Za-z0-9_%-]", "_")
+		if defaultFallbackName == "" then defaultFallbackName = "app" end
+
 		local wks = data.workspace
 		if type(wks) ~= "table" then
-			table.insert(errors, "missing [workspace] section")
-			wks = {}
+			if hasPopulatedSources then
+				local firstTgtName = (type(data.targets[1]) == "table" and type(data.targets[1].name) == "string")
+					and data.targets[1].name:match("^%s*(.-)%s*$") or ""
+				wks = { name = (firstTgtName ~= "" and firstTgtName) or defaultFallbackName }
+			else
+				table.insert(errors, "missing [workspace] section")
+				wks = {}
+			end
 		else
 			checkAllowedKeys(wks, {
 				name = true, build_dir = true, modes = true, archs = true
 			}, "[workspace]", errors)
 		end
 
-		if type(wks.name) ~= "string" or wks.name:match("^%s*$") then
+		local resolvedWksName = type(wks.name) == "string" and wks.name:match("^%s*(.-)%s*$") or ""
+		if resolvedWksName == "" and hasPopulatedSources then
+			local firstTgtName = (type(data.targets[1]) == "table" and type(data.targets[1].name) == "string")
+				and data.targets[1].name:match("^%s*(.-)%s*$") or ""
+			resolvedWksName = (firstTgtName ~= "" and firstTgtName) or defaultFallbackName
+		end
+
+		if resolvedWksName == "" then
 			table.insert(errors, "[workspace].name is required and cannot be blank")
 		end
 
@@ -316,7 +471,7 @@
 
 		local rawArchs = checkStringList(wks.archs, "[workspace].archs", errors)
 		if #rawArchs == 0 then
-			rawArchs = { "x86_64" }
+			rawArchs = { steps.detectHostArchKey() }
 		end
 		local archs = {}
 		for _, a in ipairs(rawArchs) do
@@ -343,7 +498,22 @@
 				name = true, type = true, lang = true, sources = true, includes = true
 			}, ctx, errors)
 
+			local sources = checkStringList(t.sources, ctx .. ".sources", errors)
+			local thisHasSources = (#sources > 0)
+
 			local tname = type(t.name) == "string" and t.name:match("^%s*(.-)%s*$") or ""
+			if tname == "" and thisHasSources then
+				if #sources == 1 and not sources[1]:find("*", 1, true) then
+					local stem = path.getbasename(sources[1])
+					if stem ~= "" and stem:lower() ~= "main" and stem:lower() ~= "winmain" then
+						tname = stem
+					end
+				end
+				if tname == "" then
+					tname = (i == 1 and resolvedWksName ~= "") and resolvedWksName or (defaultFallbackName .. "_" .. tostring(i))
+				end
+			end
+
 			if tname == "" then
 				table.insert(errors, ctx .. ".name is required and cannot be blank")
 			elseif seenNames[tname:lower()] then
@@ -353,6 +523,9 @@
 			end
 
 			local rawType = type(t.type) == "string" and t.type:lower():match("^%s*(.-)%s*$") or ""
+			if rawType == "" and thisHasSources then
+				rawType = inferTypeFromSources(sources)
+			end
 			local kind = steps.TARGET_TYPES[rawType]
 			if not kind then
 				table.insert(errors, string.format(
@@ -361,7 +534,10 @@
 				))
 			end
 
-			local rawLang = type(t.lang) == "string" and t.lang:lower():match("^%s*(.-)%s*$") or ""
+			local rawLang = (t.lang ~= nil) and tostring(t.lang):lower():match("^%s*(.-)%s*$") or ""
+			if rawLang == "" and thisHasSources then
+				rawLang = inferLangFromSources(sources)
+			end
 			local langInfo = steps.LANGUAGES[rawLang]
 			if not langInfo then
 				table.insert(errors, string.format(
@@ -370,7 +546,6 @@
 				))
 			end
 
-			local sources = checkStringList(t.sources, ctx .. ".sources", errors)
 			if kind and kind ~= "None" and kind ~= "Utility" and #sources == 0 then
 				table.insert(errors, string.format(
 					"%s.sources: at least one source file or glob is required for target type '%s'",
@@ -399,7 +574,7 @@
 
 		return {
 			workspace = {
-				name     = wks.name:match("^%s*(.-)%s*$"),
+				name     = resolvedWksName,
 				buildDir = buildDir,
 				modes    = modes,
 				archs    = archs,
@@ -1025,10 +1200,10 @@
 		}, "config", errors)
 
 		local wks = data.workspace
-		if type(wks) ~= "table" then
-			table.insert(errors, "missing [workspace] section")
+		if wks ~= nil and type(wks) ~= "table" then
+			table.insert(errors, "[workspace] must be a table")
 			wks = {}
-		else
+		elseif type(wks) == "table" then
 			checkAllowedKeys(wks, {
 				name = true, build_dir = true, modes = true, archs = true, subprojects = true,
 			}, "[workspace]", errors)
@@ -1036,12 +1211,12 @@
 
 		-- Extract step1-shaped data while stripping inline optional target keys
 		local step1Input = {
-			workspace = {
+			workspace = type(wks) == "table" and {
 				name      = wks.name,
 				build_dir = wks.build_dir,
 				modes     = wks.modes,
 				archs     = wks.archs,
-			},
+			} or nil,
 			targets = {},
 		}
 
@@ -1088,9 +1263,17 @@
 		local dbgInput     = (type(data.debug) == "table") and table.deepcopy(data.debug) or {}
 		local hooksInput   = (type(data.hooks) == "table") and table.deepcopy(data.hooks) or {}
 
-		for _, t in ipairs(data.targets or {}) do
-			if type(t) == "table" and type(t.name) == "string" and t.name ~= "" then
-				local tname = t.name:match("^%s*(.-)%s*$")
+		for i, t in ipairs(data.targets or {}) do
+			local resolvedTargetName = nil
+			if type(t) == "table" then
+				if type(t.name) == "string" and t.name:match("^%s*(.-)%s*$") ~= "" then
+					resolvedTargetName = t.name:match("^%s*(.-)%s*$")
+				elseif step1 and step1.targets and step1.targets[i] then
+					resolvedTargetName = step1.targets[i].name
+				end
+			end
+			if type(t) == "table" and resolvedTargetName and resolvedTargetName ~= "" then
+				local tname = resolvedTargetName
 
 				if t.public_includes ~= nil or t.public_defines ~= nil then
 					exportsInput[tname] = exportsInput[tname] or {}
@@ -1137,7 +1320,7 @@
 			end
 		end
 
-		local wksSubs = checkStringList(wks.subprojects, "[workspace].subprojects", errors)
+		local wksSubs = checkStringList(type(wks) == "table" and wks.subprojects or nil, "[workspace].subprojects", errors)
 		local extSubs = {}
 		if data.external ~= nil then
 			if type(data.external) ~= "table" then
